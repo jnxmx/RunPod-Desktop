@@ -335,7 +335,7 @@ class RunPodClient:
         }
         configured_secrets = [
             canonical
-            for canonical in ("HF_TOKEN", "CIVITAI_API_KEY", "COMFYUI_BACKUP", "API_KEY_COMFY_ORG")
+            for canonical in ("HF_TOKEN", "CIVITAI_API_KEY", "COMFYUI_BACKUP")
             if canonical in found_names
         ]
 
