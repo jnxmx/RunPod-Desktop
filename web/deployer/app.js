@@ -303,19 +303,35 @@ async function connectToPod(ctrl, port) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${res.status}`);
     }
-    // Wait briefly for pod root to be ready (avoids reloading Electron mid-reboot)
-    const deadline = Date.now() + 20000;
+    // Wait for pod agent bootstrap/reboot (if needed) and pod root readiness before reloading Electron
+    const deadline = Date.now() + 65000;
     while (Date.now() < deadline) {
+      let agentSettled = true;
       try {
-        const probe = await fetch("/", {
+        const stRes = await fetch(`${BRIDGE_BASE}/pod_agent_status`, {
           cache: "no-store",
-          signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined
+          signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined
         });
-        if (probe.ok && probe.headers.get("X-RP-Reconnecting") !== "1") {
-          break;
+        if (stRes.ok) {
+          const stData = await stRes.json().catch(() => null);
+          if (stData && stData.agent && stData.agent.state === "starting") {
+            agentSettled = false;
+          }
         }
       } catch {}
-      await new Promise((r) => setTimeout(r, 1500));
+
+      if (agentSettled) {
+        try {
+          const probe = await fetch("/", {
+            cache: "no-store",
+            signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined
+          });
+          if (probe.ok && probe.headers.get("X-RP-Reconnecting") !== "1") {
+            break;
+          }
+        } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 500));
     }
     window.location.reload();
   } catch (err) {
@@ -2705,11 +2721,14 @@ function createPodCardElement(ctrl) {
     ? "Открыть"
     : `Открыть · ${getHttpPortLabel(initPrimaryPort)}`;
   openComfyBtn.addEventListener("click", async () => {
+    const prevLabel = openComfyBtn.textContent;
     openComfyBtn.disabled = true;
+    openComfyBtn.textContent = "Подключение...";
     try {
       await connectToPod(ctrl, getPodHttpPortsConfig(ctrl).primaryPort || 7860);
     } catch (err) {
       alert(`Не удалось подключиться: ${err.message}`);
+      openComfyBtn.textContent = prevLabel;
       openComfyBtn.disabled = false;
     }
   });

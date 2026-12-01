@@ -168,6 +168,13 @@ class BridgeAPI:
         if path == "/__rp_bridge/agent/refresh" and method == "POST":
             return await self._handle_agent_refresh(request)
 
+        if path == "/__rp_bridge/pod_agent_status" and method == "GET":
+            flag = self.pod_agent_manager.get_feature_flag() if self.pod_agent_manager is not None else None
+            return web.json_response(
+                {"ok": True, "agent": flag},
+                headers={"Cache-Control": "no-store"},
+            )
+
         if path == "/__rp_bridge/topbar.js" and method == "GET":
             return self._serve_static(WEB_DIR / "topbar.js", "application/javascript")
 
