@@ -296,11 +296,26 @@ async function connectToPod(ctrl, port) {
     const res = await fetch(`${BRIDGE_BASE}/connect`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    // Wait briefly for pod root to be ready (avoids reloading Electron mid-reboot)
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      try {
+        const probe = await fetch("/", {
+          cache: "no-store",
+          signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined
+        });
+        if (probe.ok && probe.headers.get("X-RP-Reconnecting") !== "1") {
+          break;
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 1500));
     }
     window.location.reload();
   } catch (err) {

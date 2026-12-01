@@ -8,11 +8,12 @@ from typing import Optional
 from aiohttp import web
 
 from .agent_bridge import (
-    LocalAgentCatalogRefresher,
-    get_local_agent_feature_flag,
+    agent_loopback_refusal_body,
     is_local_agent_path,
+    is_trusted_local_agent_request,
 )
 from .bridge_api import BridgeAPI
+from .pod_agent_manager import PodAgentManager
 from .proxy import PodProxy
 from .runpod_client import RunPodClient
 
@@ -38,16 +39,28 @@ DEPLOYER_ASSET_PATHS = {
 def create_bridge_middleware(
     bridge_api: Optional[BridgeAPI] = None,
     pod_proxy: Optional[PodProxy] = None,
+    pod_agent_manager: Optional[PodAgentManager] = None,
 ):
     """Build the aiohttp middleware that routes between deployer, remote pod, and healthchecks."""
-    proxy = pod_proxy or PodProxy(agent_feature_provider=get_local_agent_feature_flag)
+    agent_mgr = pod_agent_manager
+    if agent_mgr is None and bridge_api is not None:
+        agent_mgr = getattr(bridge_api, "pod_agent_manager", None)
+
+    if pod_proxy is not None:
+        proxy = pod_proxy
+    else:
+        if agent_mgr is None:
+            agent_mgr = PodAgentManager()
+        proxy = PodProxy(agent_feature_provider=agent_mgr.get_feature_flag)
+        if agent_mgr._on_status_change is None:
+            agent_mgr._on_status_change = proxy.broadcast_agent_status
+
     if bridge_api is not None:
         api = bridge_api
     else:
-        refresher = LocalAgentCatalogRefresher(on_status_change=proxy.broadcast_agent_status)
-        api = BridgeAPI(
-            agent_refresher=lambda pod_id, force=False: refresher.refresh_for_pod(pod_id, force=force)
-        )
+        if agent_mgr is None:
+            agent_mgr = PodAgentManager(on_status_change=proxy.broadcast_agent_status)
+        api = BridgeAPI(pod_agent_manager=agent_mgr)
 
     @web.middleware
     async def runpod_desktop_middleware(request: web.Request, handler):
@@ -57,6 +70,34 @@ def create_bridge_middleware(
             return await api.handle_bridge_request(request)
 
         if is_local_agent_path(path):
+            if api.state.mode == "remote":
+                if not is_trusted_local_agent_request(request):
+                    return web.json_response(agent_loopback_refusal_body(request), status=403)
+                target = agent_mgr.get_relay_target() if agent_mgr is not None else None
+                if target is None:
+                    return web.Response(
+                        status=503,
+                        headers={"Retry-After": "2"},
+                        text="the pod agent is not ready",
+                    )
+                target_pod_id, target_port, target_token, relay_key = target
+                upgrade = request.headers.get("Upgrade", "").lower()
+                if upgrade == "websocket":
+                    return await proxy.handle_pod_agent_ws(
+                        request,
+                        target_pod_id,
+                        port=target_port,
+                        token=target_token,
+                        relay_key=relay_key,
+                        on_agent_message_done=getattr(agent_mgr, "schedule_sync_from_pod", None),
+                    )
+                return await proxy.handle_pod_agent_http(
+                    request,
+                    target_pod_id,
+                    port=target_port,
+                    token=target_token,
+                    relay_key=relay_key,
+                )
             return await handler(request)
 
         if api.state.mode == "remote":
@@ -117,18 +158,24 @@ def _install_on_comfy_server() -> None:
         return
 
     client = RunPodClient()
-    proxy = PodProxy(agent_feature_provider=get_local_agent_feature_flag)
-    refresher = LocalAgentCatalogRefresher(on_status_change=proxy.broadcast_agent_status)
+    pod_agent_manager = PodAgentManager()
+    proxy = PodProxy(agent_feature_provider=pod_agent_manager.get_feature_flag)
+    pod_agent_manager._on_status_change = proxy.broadcast_agent_status
     api = BridgeAPI(
         runpod_client=client,
-        agent_refresher=lambda pod_id, force=False: refresher.refresh_for_pod(pod_id, force=force),
+        pod_agent_manager=pod_agent_manager,
     )
-    middleware, _, _ = create_bridge_middleware(bridge_api=api, pod_proxy=proxy)
+    middleware, _, _ = create_bridge_middleware(
+        bridge_api=api,
+        pod_proxy=proxy,
+        pod_agent_manager=pod_agent_manager,
+    )
 
     app.middlewares.insert(0, middleware)
     app._runpod_desktop_installed = True
 
     async def _cleanup(_app: web.Application) -> None:
+        await pod_agent_manager.disconnect()
         await client.close()
         await proxy.close()
 

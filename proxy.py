@@ -373,7 +373,7 @@ class PodProxy:
                 headers=headers,
                 data=data_arg,
                 allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=15 if is_root_html else None, connect=15),
+                timeout=aiohttp.ClientTimeout(total=15 if is_root_html else None, connect=15, sock_read=60),
             ) as upstream_resp:
                 if is_document_nav:
                     if is_root_html and upstream_resp.status in (502, 503, 504):
@@ -626,3 +626,167 @@ class PodProxy:
                 await client_ws.close(code=1013, message=b"Upstream WebSocket unavailable")
                 return client_ws
             return web.Response(status=503, text="Upstream WebSocket unavailable")
+
+    async def handle_pod_agent_http(
+        self,
+        request: web.Request,
+        pod_id: str,
+        *,
+        port: int = 7860,
+        token: str = "",
+        relay_key: str = "",
+    ) -> web.StreamResponse:
+        """Proxy /api/agent/* or /api/workflows/* HTTP requests to the pod's ComfyUI-Web-Terminal relay."""
+        if not is_valid_pod_id(pod_id):
+            return web.Response(status=400, text="Invalid pod ID")
+        if not relay_key:
+            return web.Response(
+                status=503,
+                headers={"Retry-After": "2"},
+                text="the pod agent is not ready",
+            )
+
+        target_origin = self._build_http_origin(pod_id, port)
+        target_url = f"{target_origin}/__rp_pod_agent{request.rel_url}"
+        headers = self._build_upstream_headers(request, target_origin, force_identity=False)
+        headers.pop("Origin", None)
+        headers.pop("origin", None)
+        headers["X-RP-Pod-Agent-Key"] = relay_key
+        if token and not any(k.lower() == "authorization" for k in headers):
+            headers["Authorization"] = f"Bearer {token}"
+
+        session = await self.get_session()
+        data_arg = None
+        if request.method not in ("GET", "HEAD", "OPTIONS") and request.body_exists:
+            headers.pop("Content-Length", None)
+            headers.pop("content-length", None)
+
+            async def _stream_request_body():
+                async for chunk in request.content.iter_chunked(65536):
+                    yield chunk
+
+            data_arg = _stream_request_body()
+
+        try:
+            async with session.request(
+                request.method,
+                target_url,
+                headers=headers,
+                data=data_arg,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=None, connect=15),
+            ) as upstream_resp:
+                resp_headers = self._build_response_headers(
+                    upstream_resp.headers,
+                    target_origin,
+                    drop_encoding=False,
+                    path=request.path,
+                    clear_cache=False,
+                )
+                stream_resp = web.StreamResponse(status=upstream_resp.status, headers=resp_headers)
+                await stream_resp.prepare(request)
+                try:
+                    async for chunk in upstream_resp.content.iter_chunked(65536):
+                        if chunk:
+                            await stream_resp.write(chunk)
+                except (ConnectionError, asyncio.CancelledError):
+                    pass
+                return stream_resp
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            return web.Response(status=502, text=f"the pod agent is not reachable: {exc}")
+
+    async def handle_pod_agent_ws(
+        self,
+        request: web.Request,
+        pod_id: str,
+        *,
+        port: int = 7860,
+        token: str = "",
+        relay_key: str = "",
+        on_agent_message_done: Optional[Callable[[], None]] = None,
+    ) -> web.StreamResponse:
+        """Proxy /api/agent/events WebSocket to the pod's ComfyUI-Web-Terminal relay."""
+        if not is_valid_pod_id(pod_id):
+            return web.Response(status=400, text="Invalid pod ID")
+        if not relay_key:
+            return web.Response(
+                status=503,
+                headers={"Retry-After": "2"},
+                text="the pod agent is not ready",
+            )
+
+        http_origin = self._build_http_origin(pod_id, port)
+        ws_origin = self._build_ws_origin(pod_id, port)
+        target_ws_url = f"{ws_origin}/__rp_pod_agent{request.rel_url}"
+        parsed_http = urlparse(http_origin)
+
+        ws_headers = {
+            "Host": parsed_http.netloc,
+            "User-Agent": _normalize_upstream_user_agent(request.headers.get("User-Agent")),
+            "X-RP-Pod-Agent-Key": relay_key,
+        }
+        for hdr in ("Cookie", "Authorization"):
+            if hdr in request.headers:
+                ws_headers[hdr] = request.headers[hdr]
+        if token and "Authorization" not in ws_headers:
+            ws_headers["Authorization"] = f"Bearer {token}"
+
+        session = await self.get_session()
+        client_ws: Optional[web.WebSocketResponse] = None
+        try:
+            async with session.ws_connect(
+                target_ws_url,
+                headers=ws_headers,
+                max_msg_size=16 * 1024 * 1024,
+                heartbeat=30,
+                timeout=aiohttp.ClientTimeout(total=None, connect=20),
+            ) as upstream_ws:
+                client_ws = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024, heartbeat=30)
+                await client_ws.prepare(request)
+
+                async def _forward_client_to_upstream() -> None:
+                    async for msg in client_ws:
+                        if msg.type == WSMsgType.TEXT:
+                            await upstream_ws.send_str(msg.data)
+                        elif msg.type == WSMsgType.BINARY:
+                            await upstream_ws.send_bytes(msg.data)
+                        elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
+                            break
+
+                async def _forward_upstream_to_client() -> None:
+                    async for msg in upstream_ws:
+                        if msg.type == WSMsgType.TEXT:
+                            await client_ws.send_str(msg.data)
+                            if on_agent_message_done is not None and (
+                                '"agent_message_done"' in msg.data
+                                or '"agent_message_error"' in msg.data
+                                or '"agent_turn_completed"' in msg.data
+                            ):
+                                with contextlib.suppress(Exception):
+                                    on_agent_message_done()
+                        elif msg.type == WSMsgType.BINARY:
+                            await client_ws.send_bytes(msg.data)
+                        elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
+                            break
+
+                t1 = asyncio.create_task(_forward_client_to_upstream())
+                t2 = asyncio.create_task(_forward_upstream_to_client())
+                done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                for task in done:
+                    with contextlib.suppress(Exception):
+                        await task
+
+                if not upstream_ws.closed:
+                    await upstream_ws.close()
+                if not client_ws.closed:
+                    await client_ws.close()
+                return client_ws
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            if client_ws is not None and not client_ws.closed:
+                await client_ws.close(code=1013, message=b"Pod agent WebSocket unavailable")
+                return client_ws
+            return web.Response(status=503, text="Pod agent WebSocket unavailable")

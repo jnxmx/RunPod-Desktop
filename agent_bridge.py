@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import os
 import re
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
+from aiohttp import web
+
 LOCAL_AGENT_ROUTE_PREFIXES: tuple[str, ...] = ("/api/agent", "/api/workflows")
+_AGENT_FORWARDED_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")
 AGENTS_BLOCK_BEGIN = "<!-- RUNPOD-DESKTOP:BEGIN -->"
 AGENTS_BLOCK_END = "<!-- RUNPOD-DESKTOP:END -->"
 _AGENTS_BLOCK_RE = re.compile(
@@ -20,8 +25,65 @@ _AGENTS_BLOCK_RE = re.compile(
 
 
 def is_local_agent_path(path: str) -> bool:
-    """Return True if path belongs to the local ComfyUI Agent API routes."""
+    """Return True if path belongs to the ComfyUI Agent API routes."""
     return any(path == prefix or path.startswith(prefix + "/") for prefix in LOCAL_AGENT_ROUTE_PREFIXES)
+
+
+def _is_loopback_addr(host: Optional[str]) -> bool:
+    if host == "localhost":
+        return True
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return mapped.is_loopback if mapped is not None else ip.is_loopback
+    except ValueError:
+        return False
+
+
+def _request_host_name(request: web.Request) -> Optional[str]:
+    try:
+        return urllib.parse.urlsplit("//" + request.host).hostname
+    except ValueError:
+        return None
+
+
+def _is_same_origin_header(origin: str, request: web.Request) -> bool:
+    parts = urllib.parse.urlsplit(origin)
+    return parts.scheme.lower() == request.scheme.lower() and parts.netloc.lower() == request.host.lower()
+
+
+def is_trusted_local_agent_request(request: web.Request) -> bool:
+    """Enforce the same loopback + same-origin trust boundary as comfy_agent/host.py."""
+    if not _is_loopback_addr(request.remote) or not _is_loopback_addr(_request_host_name(request)):
+        return False
+    if request.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+        return False
+    if any(h in request.headers for h in _AGENT_FORWARDED_HEADERS):
+        return False
+    origin = request.headers.get("Origin")
+    same_origin = origin is not None and _is_same_origin_header(origin, request)
+    if request.method not in ("GET", "HEAD", "OPTIONS") or request.headers.get("Upgrade", "").lower() == "websocket":
+        return same_origin
+    return origin is None or same_origin
+
+
+def agent_loopback_refusal_body(request: web.Request) -> dict[str, str]:
+    """Return the standard 403 refusal payload expected by the ComfyUI Agent frontend."""
+    name = _request_host_name(request)
+    proxied = any(h in request.headers for h in _AGENT_FORWARDED_HEADERS)
+    if name is not None and not _is_loopback_addr(name) and not proxied:
+        message = (
+            "The agent only works when ComfyUI is opened on the computer it runs on, by a local address. "
+            "Open http://127.0.0.1 in a browser on that computer to use the agent."
+        )
+    else:
+        message = (
+            "The agent only answers ComfyUI's own page on this computer. "
+            "Open ComfyUI directly in the browser, not through another site or a proxy, to use the agent."
+        )
+    return {"error": message, "code": "agent_loopback_only"}
 
 
 def _load_comfy_agent_host_module() -> Any:

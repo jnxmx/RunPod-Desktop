@@ -13,7 +13,6 @@ from urllib.parse import urlparse
 
 from aiohttp import web
 
-from .agent_bridge import sync_agent_standing_instructions
 from .config import (
     CONFIG_PATH,
     clear_api_key,
@@ -23,6 +22,7 @@ from .config import (
     save_config,
     set_api_key,
 )
+from .pod_agent_manager import PodAgentManager
 from .pod_terminal import PodTerminalExecutor, is_loopback_bridge_request
 from .runpod_client import RunPodClient, is_valid_pod_id
 from .updater import PluginUpdater
@@ -66,6 +66,7 @@ class BridgeAPI:
         updater: Optional[PluginUpdater] = None,
         pod_executor: Optional[PodTerminalExecutor] = None,
         agent_data_dir: Optional[Path] = None,
+        pod_agent_manager: Optional[PodAgentManager] = None,
     ) -> None:
         self.client = runpod_client or RunPodClient()
         self.config_path = config_path
@@ -73,6 +74,7 @@ class BridgeAPI:
         self._agent_refresher = agent_refresher
         self.updater = updater or PluginUpdater()
         self.pod_executor = pod_executor or PodTerminalExecutor()
+        self.pod_agent_manager = pod_agent_manager
         self._agent_data_dir = agent_data_dir
         self._local_comfy_url: str = "http://127.0.0.1:8188"
         cfg = load_config(self.config_path)
@@ -87,21 +89,14 @@ class BridgeAPI:
         self._key_meta_cache_key: str = ""
         self._key_meta_cache_ts: float = 0.0
         self._key_meta_cache_data: Optional[dict[str, Any]] = None
-        self._sync_agent_instructions(self.state.active_pod, self._local_comfy_url)
 
     def _sync_agent_instructions(
         self,
         active_pod: Optional[dict[str, Any]],
         comfy_url: Optional[str] = None,
     ) -> None:
-        try:
-            sync_agent_standing_instructions(
-                active_pod,
-                comfy_url or self._local_comfy_url,
-                agent_data_dir=self._agent_data_dir,
-            )
-        except Exception:
-            pass
+        # Agent now runs inside the RunPod pod; never write AGENTS.md to the user's local drive.
+        return
 
     def consume_clear_cache_flag(self) -> bool:
         """Return and clear the one-shot Clear-Site-Data cache flag."""
@@ -475,7 +470,8 @@ class BridgeAPI:
         save_config({"active_pod": active_pod}, self.config_path)
         port = request.url.port or 8188
         self._local_comfy_url = f"http://127.0.0.1:{port}"
-        self._sync_agent_instructions(active_pod, self._local_comfy_url)
+        if self.pod_agent_manager is not None:
+            self.pod_agent_manager.start_for_pod(pod_id, port=port_num, token=token)
         if self._agent_refresher is not None:
             asyncio.create_task(self._safe_refresh_agent(pod_id, force=False))
         return web.json_response({"ok": True, "mode": "remote", "activePod": active_pod})
@@ -485,7 +481,8 @@ class BridgeAPI:
         self.state.clear_cache_next = True
         self._pods_summary_cache_ts = 0.0
         self._pods_summary_cache_data = None
-        self._sync_agent_instructions(None, self._local_comfy_url)
+        if self.pod_agent_manager is not None:
+            await self.pod_agent_manager.disconnect()
         return web.json_response({"ok": True, "mode": "deployer"})
 
     async def _handle_pod_terminate(self, _request: web.Request) -> web.Response:
@@ -496,7 +493,8 @@ class BridgeAPI:
             self.state.clear_cache_next = True
             self._pods_summary_cache_ts = 0.0
             self._pods_summary_cache_data = None
-            self._sync_agent_instructions(None, self._local_comfy_url)
+            if self.pod_agent_manager is not None:
+                await self.pod_agent_manager.disconnect()
             return web.json_response({"ok": False, "error": "Нет активного пода."}, status=400)
 
         api_key = get_api_key(self.config_path)
@@ -508,7 +506,8 @@ class BridgeAPI:
             self._pods_summary_cache_ts = 0.0
             self._pods_summary_cache_data = None
             save_config({"active_pod": None}, self.config_path)
-            self._sync_agent_instructions(None, self._local_comfy_url)
+            if self.pod_agent_manager is not None:
+                await self.pod_agent_manager.disconnect()
         return web.json_response(result, status=status)
 
     async def _handle_pods_summary(self, _request: web.Request) -> web.Response:
@@ -616,12 +615,25 @@ class BridgeAPI:
         )
 
     async def _safe_refresh_agent(self, pod_id: str, *, force: bool = False) -> dict[str, Any]:
-        if self._agent_refresher is None:
-            return {"ok": False, "reason": "unconfigured"}
-        try:
-            return await self._agent_refresher(pod_id, force)
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        if self._agent_refresher is not None:
+            try:
+                return await self._agent_refresher(pod_id, force)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        if self.pod_agent_manager is not None:
+            active = self.state.active_pod or {}
+            port = int(active.get("port") or 7860)
+            token = str(active.get("token") or "").strip()
+            try:
+                return await self.pod_agent_manager.ensure_pod_agent(
+                    pod_id,
+                    port=port,
+                    token=token,
+                    force=force,
+                )
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        return {"ok": False, "reason": "unconfigured"}
 
     async def _handle_agent_refresh(self, _request: web.Request) -> web.Response:
         pod_id = str((self.state.active_pod or {}).get("podId") or "").strip()

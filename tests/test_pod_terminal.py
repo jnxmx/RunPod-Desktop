@@ -279,10 +279,7 @@ class PodTerminalBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(conn.status, 200)
 
         agents_path = self.agent_dir / "AGENTS.md"
-        self.assertTrue(agents_path.is_file())
-        agents_text = agents_path.read_text(encoding="utf-8")
-        self.assertIn(f"http://127.0.0.1:{self.bridge_server.port}/__rp_bridge/pod/exec", agents_text)
-        self.assertIn("9m22ly94ns203s", agents_text)
+        self.assertFalse(agents_path.exists())
 
         # Normal command + secret redaction in output
         self.next_stdout = f"done key={self.saved_api_key} hf=hf_TestSecretToken123456"
@@ -312,13 +309,10 @@ class PodTerminalBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.decoded_commands[-1], long_cmd)
         self.assertGreaterEqual(self.received_chunk_counts[-1], 3)
 
-        # Disconnect removes pod-specific id while keeping the RunPod standing instructions active
+        # Disconnect leaves local agent directory untouched
         disc = await self.client.post("/__rp_bridge/disconnect", json={})
         self.assertEqual(disc.status, 200)
-        self.assertTrue(agents_path.is_file())
-        post_disc_text = agents_path.read_text(encoding="utf-8")
-        self.assertNotIn("9m22ly94ns203s", post_disc_text)
-        self.assertIn("/workspace/ComfyUI", post_disc_text)
+        self.assertFalse(agents_path.exists())
 
     async def test_prefers_http_exec_when_available_with_clean_stdout_stderr(self) -> None:
         http_app = web.Application()

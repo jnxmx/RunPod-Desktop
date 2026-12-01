@@ -172,6 +172,7 @@ class AgentBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         upstream_app.router.add_route("GET", "/ws", upstream_ws)
         upstream_app.router.add_route("GET", "/ws/terminal", upstream_ws)
+        upstream_app.router.add_route("GET", "/__rp_pod_agent/api/agent/events", upstream_ws)
         upstream_app.router.add_route("*", "/{tail:.*}", upstream_http)
 
         self.upstream_server = TestServer(upstream_app)
@@ -180,15 +181,33 @@ class AgentBridgeTests(unittest.IsolatedAsyncioTestCase):
         upstream_http_origin = f"http://{self.upstream_server.host}:{self.upstream_server.port}"
         upstream_ws_origin = f"ws://{self.upstream_server.host}:{self.upstream_server.port}"
 
+        class _FakePodAgentMgr:
+            def __init__(self) -> None:
+                self._on_status_change = None
+
+            def get_relay_target(self):
+                return ("testpod1234", 7860, "", "test-relay-key")
+
+            def start_for_pod(self, *_args, **_kwargs) -> None:
+                pass
+
+            async def disconnect(self) -> None:
+                pass
+
+        self.pod_agent_mgr = _FakePodAgentMgr()
         self.proxy = proxy_mod.PodProxy(
             http_origin_builder=lambda _pod_id: upstream_http_origin,
             ws_origin_builder=lambda _pod_id: upstream_ws_origin,
             agent_feature_provider=lambda: dict(self.local_agent_flag),
         )
-        self.api = bridge_api_mod.BridgeAPI(config_path=self.config_path)
+        self.api = bridge_api_mod.BridgeAPI(
+            config_path=self.config_path,
+            pod_agent_manager=self.pod_agent_mgr,  # type: ignore[arg-type]
+        )
         middleware, _, _ = PKG.create_bridge_middleware(
             bridge_api=self.api,
             pod_proxy=self.proxy,
+            pod_agent_manager=self.pod_agent_mgr,  # type: ignore[arg-type]
         )
 
         local_app = web.Application(middlewares=[middleware])
@@ -250,29 +269,36 @@ class AgentBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.upstream_server.close()
         self._tmp_dir.cleanup()
 
-    async def test_local_agent_routes_bypass_pod_proxy(self) -> None:
+    async def test_local_agent_routes_reroute_to_pod_in_remote_mode(self) -> None:
         r1 = await self.client.get("/api/agent/identity")
         self.assertEqual(r1.status, 200)
-        self.assertEqual((await r1.json())["local"], True)
+        self.assertTrue((await r1.json())["proxied"])
 
-        r2 = await self.client.post("/api/agent/threads/new/messages", json={"content": "hi"})
+        r2 = await self.client.post(
+            "/api/agent/threads/new/messages",
+            json={"content": "hi"},
+            headers={"Origin": f"http://127.0.0.1:{self.client.port}"},
+        )
         self.assertEqual(r2.status, 200)
-        self.assertEqual((await r2.json())["local"], True)
+        self.assertTrue((await r2.json())["proxied"])
 
         r3 = await self.client.get("/api/workflows?limit=100")
         self.assertEqual(r3.status, 200)
-        self.assertEqual((await r3.json())["local"], True)
+        self.assertTrue((await r3.json())["proxied"])
 
-        async with self.client.ws_connect("/api/agent/events?token=abc") as ws:
-            msg = await ws.receive_json()
-            self.assertEqual(msg, {"type": "local_agent_hello"})
+        async with self.client.ws_connect(
+            "/api/agent/events?token=abc",
+            headers={"Origin": f"http://127.0.0.1:{self.client.port}"},
+        ) as ws:
+            await ws.send_str("ping")
+            msg = await ws.receive_str()
+            self.assertEqual(msg, "ping")
 
-        self.assertEqual(self.upstream_requests, [])
-        self.assertEqual(self.upstream_ws_paths, [])
-        self.assertIn(("GET", "/api/agent/identity"), self.local_requests)
-        self.assertIn(("POST", "/api/agent/threads/new/messages"), self.local_requests)
-        self.assertIn(("GET", "/api/workflows?limit=100"), self.local_requests)
-        self.assertIn(("GET", "/api/agent/events?token=abc"), self.local_requests)
+        self.assertEqual(self.local_requests, [])
+        self.assertIn(("GET", "/__rp_pod_agent/api/agent/identity"), self.upstream_requests)
+        self.assertIn(("POST", "/__rp_pod_agent/api/agent/threads/new/messages"), self.upstream_requests)
+        self.assertIn(("GET", "/__rp_pod_agent/api/workflows?limit=100"), self.upstream_requests)
+        self.assertIn("/__rp_pod_agent/api/agent/events?token=abc", self.upstream_ws_paths)
 
     async def test_comfy_routes_still_proxy_to_pod(self) -> None:
         r1 = await self.client.get("/api/object_info")

@@ -104,9 +104,15 @@
       await fetch("/__rp_bridge/disconnect", { method: "POST" });
       window.location.reload();
     });
+    let inFlight = false;
     async function checkReady() {
+      if (inFlight) return;
+      inFlight = true;
       try {
-        const res = await fetch("/", { cache: "no-store" });
+        const res = await fetch("/", {
+          cache: "no-store",
+          signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined
+        });
         if (res.ok && res.headers.get("X-RP-Reconnecting") !== "1") {
           window.location.reload();
           return;
@@ -114,6 +120,8 @@
         statusText.textContent = "Под ещё запускается или выключен. Повторная проверка через 4 сек…";
       } catch {
         statusText.textContent = "Ожидание ответа от пода…";
+      } finally {
+        inFlight = false;
       }
     }
     document.getElementById("retry-btn").addEventListener("click", checkReady);
