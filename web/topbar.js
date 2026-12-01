@@ -782,15 +782,15 @@
   });
 
   // Prevent & clean up Comfy Desktop's local terminal stopgap ("Open Desktop Terminal")
-  function cleanupDesktopTerminalStopgap() {
+  const STOPGAP_TEXT = "Terminal commands run in a protected Desktop window.";
+
+  function unregisterStopgapTab() {
     const stopgap = window.__comfyDesktopTerminalStopgap;
     if (stopgap) {
       stopgap.registered = true;
       stopgap.tabBarInjectorStarted = true;
       try { stopgap.tabBarObserver?.disconnect(); } catch {}
     }
-
-    document.querySelectorAll(".__comfy-desktop-popout-btn").forEach((el) => el.remove());
 
     try {
       const app = window.comfyAPI?.app?.app;
@@ -819,13 +819,26 @@
         }
       }
     } catch {}
+  }
 
-    // Remove any already-rendered stopgap block inside the bottom panel body
-    const candidates = document.querySelectorAll("div, span, p");
+  function removeStopgapFromNode(rootEl) {
+    if (!rootEl || rootEl.nodeType !== 1 || host.contains(rootEl)) return;
+    if (rootEl.classList?.contains("__comfy-desktop-popout-btn")) {
+      rootEl.remove();
+      return;
+    }
+    rootEl.querySelectorAll?.(".__comfy-desktop-popout-btn").forEach((el) => el.remove());
+
+    if (!rootEl.textContent || !rootEl.textContent.includes(STOPGAP_TEXT)) return;
+
+    const candidates =
+      rootEl.childElementCount === 0 && rootEl.matches?.("div, span, p")
+        ? [rootEl]
+        : rootEl.querySelectorAll?.("div, span, p") || [];
     for (const el of candidates) {
       if (host.contains(el)) continue;
       if (el.childElementCount !== 0) continue;
-      if ((el.textContent || "").trim() !== "Terminal commands run in a protected Desktop window.") continue;
+      if ((el.textContent || "").trim() !== STOPGAP_TEXT) continue;
       const contentBox = el.parentElement;
       const container = contentBox?.parentElement;
       if (contentBox) contentBox.remove();
@@ -841,34 +854,51 @@
     }
   }
 
+  function cleanupDesktopTerminalStopgap(addedRoots) {
+    unregisterStopgapTab();
+    if (!addedRoots) return;
+    for (const el of addedRoots) {
+      if (el && el.isConnected) removeStopgapFromNode(el);
+    }
+  }
+
   let terminalScanQueued = false;
+  const pendingAddedRoots = new Set();
   function scheduleTerminalScan() {
     if (terminalScanQueued) return;
     terminalScanQueued = true;
     requestAnimationFrame(() => {
       terminalScanQueued = false;
-      cleanupDesktopTerminalStopgap();
+      const batch = Array.from(pendingAddedRoots);
+      pendingAddedRoots.clear();
+      cleanupDesktopTerminalStopgap(batch);
     });
   }
 
   function startTerminalObserver() {
     const root = document.body || document.documentElement;
     if (!root) return;
-    cleanupDesktopTerminalStopgap();
+    cleanupDesktopTerminalStopgap([root]);
     const observer = new MutationObserver((mutations) => {
+      let queuedAny = false;
       for (const m of mutations) {
         if (m.target === host || host.contains(m.target)) continue;
-        if (m.type === "childList" && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
-          scheduleTerminalScan();
-          return;
+        if (m.type === "childList" && m.addedNodes.length > 0) {
+          for (const node of m.addedNodes) {
+            if (node.nodeType === 1 && !host.contains(node)) {
+              pendingAddedRoots.add(node);
+              queuedAny = true;
+            }
+          }
         }
       }
+      if (queuedAny) scheduleTerminalScan();
     });
     observer.observe(root, { childList: true, subtree: true });
 
     let tries = 0;
     const timer = setInterval(() => {
-      cleanupDesktopTerminalStopgap();
+      unregisterStopgapTab();
       tries += 1;
       if (tries >= 24) clearInterval(timer);
     }, 250);
