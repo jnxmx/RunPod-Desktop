@@ -949,4 +949,36 @@
       refreshPodsSummary();
     })
     .catch(() => {});
+
+  // Auto-recover if remote ComfyUI rebooted mid-bundle-load and left #splash-loader stuck
+  setTimeout(() => {
+    if (!document.getElementById("splash-loader")) return;
+    try {
+      const lastStr = sessionStorage.getItem("__rpSplashReloadAt");
+      const lastTs = lastStr ? Number(lastStr) : 0;
+      if (Number.isFinite(lastTs) && Date.now() - lastTs < 30000) return;
+    } catch {}
+    let attempts = 0;
+    const splashTimer = setInterval(async () => {
+      if (!document.getElementById("splash-loader")) {
+        clearInterval(splashTimer);
+        return;
+      }
+      attempts += 1;
+      if (attempts > 30) {
+        clearInterval(splashTimer);
+        return;
+      }
+      try {
+        const res = await fetch("/api/system_stats", { cache: "no-store" });
+        if (res.ok && document.getElementById("splash-loader")) {
+          clearInterval(splashTimer);
+          try {
+            sessionStorage.setItem("__rpSplashReloadAt", String(Date.now()));
+          } catch {}
+          window.location.reload();
+        }
+      } catch {}
+    }, 1500);
+  }, 10000);
 })();

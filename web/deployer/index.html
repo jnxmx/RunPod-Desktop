@@ -13,6 +13,10 @@
 </head>
 <body>
   <div class="app-shell">
+    <div id="pending-launch-banner" hidden style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px;padding:10px 14px;border-radius:10px;background:rgba(59,130,246,0.14);border:1px solid rgba(59,130,246,0.38);color:#dbeafe;font-size:13px;">
+      <span id="pending-launch-text">Ожидает открытия после деплоя пода...</span>
+      <button type="button" id="pending-launch-clear" class="btn btn-secondary-sm" style="padding:4px 10px;font-size:12px;">Отменить</button>
+    </div>
     <!-- Centered API Key Onboarding Screen (shown when logged out / no key saved) -->
     <section id="auth-onboarding" class="onboarding-screen" hidden aria-label="Подключение RunPod">
       <div class="onboarding-panel" id="onboarding-panel">
@@ -323,6 +327,17 @@
           <!-- Pod Cards Container -->
           <div id="pods-list" class="pods-list" aria-live="polite"></div>
         </section>
+
+        <!-- Connect ComfyUI Native Agent to Desktop LLM Subscription -->
+        <section id="agent-connect-card" class="card agent-connect-card" aria-label="Подключить ComfyUI к вашему агенту">
+          <button type="button" id="agent-connect-open-btn" class="agent-connect-trigger">
+            <div class="agent-connect-info">
+              <div class="agent-connect-title">Подключить ComfyUI к вашему агенту</div>
+              <div class="agent-connect-sub">Antigravity, Codex, Claude Code, OpenCode, Ollama / LM Studio</div>
+            </div>
+            <span class="btn btn-secondary-sm">Настроить</span>
+          </button>
+        </section>
       </div>
 
       <!-- RIGHT COLUMN: Template + Options + GPU Catalog -->
@@ -549,6 +564,56 @@
           <li>Все запросы идут напрямую на api.runpod.io без сторонних серверов.</li>
           <li>Локально ключ сохраняется в config.json с правами 0600 (только для вашего пользователя). Не ставьте сторонние кастомные ноды в этот локальный билд.</li>
         </ul>
+      </div>
+    </div>
+  </div>
+
+  <div id="agent-connect-modal" class="comfy-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="agent-connect-modal-title" hidden>
+    <div class="comfy-modal-shell">
+      <button type="button" id="agent-modal-close" class="comfy-modal-close-outside" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18" />
+          <path d="m6 6 12 12" />
+        </svg>
+      </button>
+      <div class="comfy-modal-panel template-modal-panel">
+        <div class="template-modal-content">
+          <header class="template-modal-header">
+            <h2 id="agent-connect-modal-title" class="template-modal-title">Подключить ComfyUI к вашему агенту</h2>
+            <p class="template-modal-sub">Выберите подписку или локальный бэкенд сверху и выполните шаги ниже.</p>
+          </header>
+
+          <div class="agent-tabs" role="tablist" aria-label="Поддерживаемые агенты">
+            <button type="button" class="agent-tab is-active" role="tab" aria-selected="true" data-agent-tab="antigravity">Antigravity</button>
+            <button type="button" class="agent-tab" role="tab" aria-selected="false" data-agent-tab="codex">Codex</button>
+            <button type="button" class="agent-tab" role="tab" aria-selected="false" data-agent-tab="claude">Claude Code</button>
+            <button type="button" class="agent-tab" role="tab" aria-selected="false" data-agent-tab="opencode">OpenCode</button>
+            <button type="button" class="agent-tab" role="tab" aria-selected="false" data-agent-tab="local_openai">Ollama / LM Studio</button>
+          </div>
+
+          <div class="agent-tab-panel" role="tabpanel">
+            <div class="agent-status-row">
+              <span id="agent-status-badge" class="agent-status-badge">Проверка...</span>
+              <span id="agent-status-detail" class="agent-status-detail"></span>
+            </div>
+            <ol id="agent-steps-list" class="agent-steps-list"></ol>
+            <div id="agent-cmd-wrap" class="agent-cmd-wrap" hidden>
+              <pre id="agent-cmd-code" class="agent-code-block"></pre>
+            </div>
+          </div>
+
+          <div class="agent-panel-note">
+            После настройки запустите под — нативный <b>Comfy Agent</b> сам подключится к выбранному бэкенду (без входа в Comfy Cloud). Переключать бэкенд, модель и reasoning можно прямо под полем ввода чата.
+          </div>
+        </div>
+
+        <footer class="template-modal-footer">
+          <button type="button" id="agent-refresh-btn" class="btn btn-secondary">Проверить снова</button>
+          <div class="template-modal-actions-right">
+            <button type="button" id="agent-copy-cmd-btn" class="btn btn-subtle" hidden>Скопировать команду</button>
+            <button type="button" id="agent-modal-cancel" class="btn btn-primary">Закрыть</button>
+          </div>
+        </footer>
       </div>
     </div>
   </div>

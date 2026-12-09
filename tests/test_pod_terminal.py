@@ -35,8 +35,8 @@ def _load_package():
 
 
 _load_package()
-agent_bridge_mod = sys.modules["runpod_desktop_pkg.agent_bridge"]
 bridge_api_mod = sys.modules["runpod_desktop_pkg.bridge_api"]
+cloud_mgr_mod = sys.modules["runpod_desktop_pkg.cloud_agent_manager"]
 config_mod = sys.modules["runpod_desktop_pkg.config"]
 pod_terminal_mod = sys.modules["runpod_desktop_pkg.pod_terminal"]
 
@@ -97,73 +97,6 @@ class PodTerminalUnitTests(unittest.TestCase):
         self.assertIn("[REDACTED_GITHUB_TOKEN]", redacted)
         self.assertIn("HF_TOKEN=[REDACTED]", redacted)
         self.assertIn("custom=[REDACTED]", redacted)
-
-    def test_sync_agent_standing_instructions_preserves_user_notes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            agent_dir = Path(tmp)
-            agents_file = agent_dir / "AGENTS.md"
-            user_note = "# My Custom Rules\nAlways reply concisely."
-            agents_file.write_text(user_note + "\n", encoding="utf-8")
-
-            pod = {"podId": "abc123xyz99", "gpuName": "RTX 4090"}
-            ok = agent_bridge_mod.sync_agent_standing_instructions(
-                pod,
-                "http://127.0.0.1:8199",
-                agent_data_dir=agent_dir,
-            )
-            self.assertTrue(ok)
-            content = agents_file.read_text(encoding="utf-8")
-            self.assertIn(user_note, content)
-            self.assertIn(agent_bridge_mod.AGENTS_BLOCK_BEGIN, content)
-            self.assertIn("abc123xyz99", content)
-            self.assertIn("http://127.0.0.1:8199/__rp_bridge/pod/exec", content)
-
-            # Updating with a new pod replaces the managed block cleanly without duplicating
-            ok2 = agent_bridge_mod.sync_agent_standing_instructions(
-                {"podId": "pod999new11", "gpuName": "RTX 5090"},
-                "http://127.0.0.1:8200",
-                agent_data_dir=agent_dir,
-            )
-            self.assertTrue(ok2)
-            updated = agents_file.read_text(encoding="utf-8")
-            self.assertEqual(updated.count(agent_bridge_mod.AGENTS_BLOCK_BEGIN), 1)
-            self.assertNotIn("abc123xyz99", updated)
-            self.assertIn("pod999new11", updated)
-
-            # Disconnecting (active_pod=None) switches to the generic RunPod remote block
-            ok3 = agent_bridge_mod.sync_agent_standing_instructions(
-                None,
-                agent_data_dir=agent_dir,
-            )
-            self.assertTrue(ok3)
-            generic = agents_file.read_text(encoding="utf-8")
-            self.assertIn(user_note, generic)
-            self.assertIn(agent_bridge_mod.AGENTS_BLOCK_BEGIN, generic)
-            self.assertNotIn("pod999new11", generic)
-            self.assertIn("RunPod Remote Proxy mode", generic)
-
-            # Explicit clear=True restores user notes only
-            ok4 = agent_bridge_mod.sync_agent_standing_instructions(
-                None,
-                clear=True,
-                agent_data_dir=agent_dir,
-            )
-            self.assertTrue(ok4)
-            cleared = agents_file.read_text(encoding="utf-8")
-            self.assertEqual(cleared.strip(), user_note)
-            self.assertNotIn(agent_bridge_mod.AGENTS_BLOCK_BEGIN, cleared)
-
-            # When no user notes exist, clear=True unlinks AGENTS.md
-            agents_file.write_text(
-                agent_bridge_mod.build_runpod_agents_block(pod, "http://127.0.0.1:8188"),
-                encoding="utf-8",
-            )
-            agent_bridge_mod.sync_agent_standing_instructions(
-                None,
-                clear=True,
-                agent_data_dir=agent_dir,
-            )
-            self.assertFalse(agents_file.exists())
 
 
 class PodTerminalBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -226,10 +159,16 @@ class PodTerminalBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             ws_origin_builder=lambda _pid: pod_ws_origin,
             http_origin_builder=lambda _pid: pod_http_origin,
         )
+        cloud_mgr = cloud_mgr_mod.CloudAgentManager(
+            pod_executor=executor,
+            http_origin_builder=lambda _pid, _p=7860: pod_http_origin,
+            config_path=self.config_path,
+            chat_db_path=self.tmp_path / "chat.db",
+        )
         self.bridge = bridge_api_mod.BridgeAPI(
             config_path=self.config_path,
             pod_executor=executor,
-            agent_data_dir=self.agent_dir,
+            cloud_agent_manager=cloud_mgr,
         )
 
         bridge_app = web.Application()
@@ -239,6 +178,8 @@ class PodTerminalBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(self.bridge_server)
 
     async def asyncTearDown(self) -> None:
+        if self.bridge.cloud_agent_manager is not None:
+            await self.bridge.cloud_agent_manager.disconnect()
         await self.client.close()
         await self.bridge_server.close()
         await self.pod_server.close()

@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import os
+import threading
+from pathlib import Path
 from typing import Optional
 
 from aiohttp import web
 
-from .agent_bridge import (
-    agent_loopback_refusal_body,
-    is_local_agent_path,
-    is_trusted_local_agent_request,
-)
+from .app_prompt_bridge import AppPromptBridge
 from .bridge_api import BridgeAPI
-from .pod_agent_manager import PodAgentManager
-from .proxy import PodProxy
+from .cloud_agent_manager import CloudAgentManager
+from .model_stubs import (
+    get_stubs_root,
+    initialize_model_stubs,
+    load_catalog_index,
+    resolve_comfyui_root,
+)
+from .proxy import PodProxy, _is_agent_route, FEATURES_PATHS
 from .runpod_client import RunPodClient
 
 NODE_CLASS_MAPPINGS: dict = {}
@@ -36,31 +41,62 @@ DEPLOYER_ASSET_PATHS = {
 }
 
 
+def _is_headless_app_request(request: web.Request) -> bool:
+    """Return True for headless Comfy Desktop App / remote execution requests (never Deployer UI)."""
+    path = request.path
+    if path == "/ws" and bool(request.query.get("clientId")):
+        return True
+    if request.method == "GET":
+        if (path.startswith("/object_info/") and len(path) > len("/object_info/")) or (
+            path.startswith("/api/object_info/") and len(path) > len("/api/object_info/")
+        ):
+            return True
+        if path.startswith(("/history/", "/api/history/")) or path in ("/view", "/api/view"):
+            return True
+    if request.method == "POST" and path in (
+        "/prompt",
+        "/api/prompt",
+        "/upload/image",
+        "/api/upload/image",
+        "/upload/mask",
+        "/api/upload/mask",
+    ):
+        return True
+    return False
+
+
 def create_bridge_middleware(
     bridge_api: Optional[BridgeAPI] = None,
     pod_proxy: Optional[PodProxy] = None,
-    pod_agent_manager: Optional[PodAgentManager] = None,
+    cloud_agent_manager: Optional[CloudAgentManager] = None,
 ):
     """Build the aiohttp middleware that routes between deployer, remote pod, and healthchecks."""
-    agent_mgr = pod_agent_manager
+    agent_mgr = cloud_agent_manager
     if agent_mgr is None and bridge_api is not None:
-        agent_mgr = getattr(bridge_api, "pod_agent_manager", None)
+        agent_mgr = getattr(bridge_api, "cloud_agent_manager", None)
 
-    if pod_proxy is not None:
-        proxy = pod_proxy
-    else:
-        if agent_mgr is None:
-            agent_mgr = PodAgentManager()
-        proxy = PodProxy(agent_feature_provider=agent_mgr.get_feature_flag)
-        if agent_mgr._on_status_change is None:
-            agent_mgr._on_status_change = proxy.broadcast_agent_status
+    if agent_mgr is None:
+        agent_mgr = CloudAgentManager()
 
     if bridge_api is not None:
         api = bridge_api
     else:
-        if agent_mgr is None:
-            agent_mgr = PodAgentManager(on_status_change=proxy.broadcast_agent_status)
-        api = BridgeAPI(pod_agent_manager=agent_mgr)
+        api = BridgeAPI(cloud_agent_manager=agent_mgr)
+
+    if pod_proxy is not None:
+        proxy = pod_proxy
+    else:
+        proxy = PodProxy(
+            agent_key_provider=agent_mgr.get_agent_key,
+            on_agent_turn_activity=lambda _p: agent_mgr.schedule_chat_sync(),
+        )
+
+    if getattr(proxy, "_app_prompt_bridge", None) is None:
+        proxy._app_prompt_bridge = AppPromptBridge()
+    if getattr(proxy, "_catalog_index_provider", None) is None:
+        proxy._catalog_index_provider = lambda: load_catalog_index(get_stubs_root(resolve_comfyui_root()))
+    if getattr(proxy, "_pod_capabilities_provider", None) is None:
+        proxy._pod_capabilities_provider = api.get_pod_capabilities
 
     @web.middleware
     async def runpod_desktop_middleware(request: web.Request, handler):
@@ -68,37 +104,6 @@ def create_bridge_middleware(
 
         if path.startswith("/__rp_bridge/"):
             return await api.handle_bridge_request(request)
-
-        if is_local_agent_path(path):
-            if api.state.mode == "remote":
-                if not is_trusted_local_agent_request(request):
-                    return web.json_response(agent_loopback_refusal_body(request), status=403)
-                target = agent_mgr.get_relay_target() if agent_mgr is not None else None
-                if target is None:
-                    return web.Response(
-                        status=503,
-                        headers={"Retry-After": "2"},
-                        text="the pod agent is not ready",
-                    )
-                target_pod_id, target_port, target_token, relay_key = target
-                upgrade = request.headers.get("Upgrade", "").lower()
-                if upgrade == "websocket":
-                    return await proxy.handle_pod_agent_ws(
-                        request,
-                        target_pod_id,
-                        port=target_port,
-                        token=target_token,
-                        relay_key=relay_key,
-                        on_agent_message_done=getattr(agent_mgr, "schedule_sync_from_pod", None),
-                    )
-                return await proxy.handle_pod_agent_http(
-                    request,
-                    target_pod_id,
-                    port=target_port,
-                    token=target_token,
-                    relay_key=relay_key,
-                )
-            return await handler(request)
 
         if api.state.mode == "remote":
             pod_id = str((api.state.active_pod or {}).get("podId") or "").strip()
@@ -123,7 +128,37 @@ def create_bridge_middleware(
                     clear_cache=clear_cache,
                 )
 
-        # Deployer mode
+        # Deployer mode: route headless App requests to qualifying pod without switching global UI mode
+        app_bridge = getattr(proxy, "_app_prompt_bridge", None)
+        has_active_app_jobs = bool(app_bridge is not None and app_bridge.has_active_runs())
+        is_headless_app = _is_headless_app_request(request) or (
+            has_active_app_jobs
+            and path in ("/queue", "/api/queue", "/history", "/api/history", "/interrupt", "/api/interrupt")
+        )
+        if is_headless_app:
+            headless = await api.resolve_headless_pod()
+            if headless is not None:
+                h_pod_id = str(headless.get("podId") or "").strip()
+                h_port = int(headless.get("port") or 7860)
+                h_token = str(headless.get("token") or "").strip()
+                upgrade = request.headers.get("Upgrade", "").lower()
+                if path == "/ws" or upgrade == "websocket":
+                    return await proxy.handle_ws_proxy(request, h_pod_id, port=h_port, token=h_token)
+                return await proxy.handle_http_proxy(
+                    request,
+                    h_pod_id,
+                    port=h_port,
+                    token=h_token,
+                    clear_cache=False,
+                )
+
+        # Deployer mode: never expose or run ComfyUI agent locally
+        if _is_agent_route(path):
+            return web.json_response(
+                {"error": "Agent is only available when connected to a RunPod pod."},
+                status=404,
+            )
+
         if path in LOCAL_HEALTHCHECK_PATHS:
             return await handler(request)
 
@@ -134,9 +169,41 @@ def create_bridge_middleware(
         if request.method == "GET" and path in DEPLOYER_ASSET_PATHS:
             return api.serve_deployer_file(DEPLOYER_ASSET_PATHS[path])
 
+        if request.method == "GET" and path in FEATURES_PATHS:
+            resp = await handler(request)
+            if isinstance(resp, web.Response) and resp.body:
+                try:
+                    data = json.loads(resp.body.decode("utf-8"))
+                    if isinstance(data, dict) and "agent" in data:
+                        data.pop("agent", None)
+                        return web.json_response(
+                            data,
+                            status=resp.status,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                except Exception:
+                    pass
+            return resp
+
         return await handler(request)
 
     return runpod_desktop_middleware, api, proxy
+
+
+def _disable_local_comfy_agent() -> None:
+    """Stop local app.agent_host and strip 'agent' feature flag in Desktop Deployer mode."""
+    try:
+        from app import agent_host  # type: ignore
+
+        agent_host.stop()
+    except Exception:
+        pass
+    try:
+        from comfy_api import feature_flags  # type: ignore
+
+        feature_flags.SERVER_FEATURE_FLAGS.pop("agent", None)
+    except Exception:
+        pass
 
 
 def _install_on_comfy_server() -> None:
@@ -157,25 +224,38 @@ def _install_on_comfy_server() -> None:
     if getattr(app, "_runpod_desktop_installed", False):
         return
 
+    _disable_local_comfy_agent()
+
     client = RunPodClient()
-    pod_agent_manager = PodAgentManager()
-    proxy = PodProxy(agent_feature_provider=pod_agent_manager.get_feature_flag)
-    pod_agent_manager._on_status_change = proxy.broadcast_agent_status
+    cloud_agent_manager = CloudAgentManager()
+    proxy = PodProxy(
+        agent_key_provider=cloud_agent_manager.get_agent_key,
+        on_agent_turn_activity=lambda _p: cloud_agent_manager.schedule_chat_sync(),
+    )
     api = BridgeAPI(
         runpod_client=client,
-        pod_agent_manager=pod_agent_manager,
+        cloud_agent_manager=cloud_agent_manager,
     )
     middleware, _, _ = create_bridge_middleware(
         bridge_api=api,
         pod_proxy=proxy,
-        pod_agent_manager=pod_agent_manager,
+        cloud_agent_manager=cloud_agent_manager,
     )
 
     app.middlewares.insert(0, middleware)
     app._runpod_desktop_installed = True
 
+    def _bg_init_stubs() -> None:
+        try:
+            initialize_model_stubs()
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg_init_stubs, daemon=True, name="rp-desktop-model-stubs").start()
+
     async def _cleanup(_app: web.Application) -> None:
-        await pod_agent_manager.disconnect()
+        await cloud_agent_manager.disconnect()
+        await cloud_agent_manager.chat_sync.shutdown()
         await client.close()
         await proxy.close()
 

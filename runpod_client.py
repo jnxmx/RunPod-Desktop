@@ -590,12 +590,8 @@ class RunPodClient:
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             return 502, {"ok": False, "error": str(exc)}
 
-    async def fetch_active_pods_summary(
-        self,
-        api_key: str,
-        active_pod_id: str = "",
-    ) -> Optional[dict[str, Any]]:
-        """Return aggregate active pod count and hourly spend without leaking pod details."""
+    async def list_pods(self, api_key: str) -> Optional[list[dict[str, Any]]]:
+        """Return raw pod dicts from RunPod REST API, or None on error."""
         if not api_key:
             return None
 
@@ -615,12 +611,22 @@ class RunPodClient:
 
         if not isinstance(pods, list):
             return None
+        return [p for p in pods if isinstance(p, dict)]
+
+    async def fetch_active_pods_summary(
+        self,
+        api_key: str,
+        active_pod_id: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Return aggregate active pod count and hourly spend without leaking pod details."""
+        pods = await self.list_pods(api_key)
+        if pods is None:
+            return None
 
         active_pods = [
             p
             for p in pods
-            if isinstance(p, dict)
-            and str(p.get("status") or "").strip().upper() not in ("EXITED", "TERMINATED")
+            if str(p.get("status") or "").strip().upper() not in ("EXITED", "TERMINATED")
         ]
 
         total_hourly = 0.0

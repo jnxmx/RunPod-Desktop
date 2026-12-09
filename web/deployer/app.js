@@ -303,24 +303,28 @@ async function connectToPod(ctrl, port) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${res.status}`);
     }
-    // Wait for pod agent bootstrap/reboot (if needed) and pod root readiness before reloading Electron
-    const deadline = Date.now() + 65000;
+    // Wait briefly only while legacy pod agent bootstrap is running, plus pod root readiness
+    const startTs = Date.now();
+    const bootstrapDeadline = startTs + 20000;
+    const deadline = startTs + 35000;
     while (Date.now() < deadline) {
-      let agentSettled = true;
-      try {
-        const stRes = await fetch(`${BRIDGE_BASE}/pod_agent_status`, {
-          cache: "no-store",
-          signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined
-        });
-        if (stRes.ok) {
-          const stData = await stRes.json().catch(() => null);
-          if (stData && stData.agent && stData.agent.state === "starting") {
-            agentSettled = false;
+      let agentBootstrapping = false;
+      if (Date.now() < bootstrapDeadline) {
+        try {
+          const stRes = await fetch(`${BRIDGE_BASE}/cloud_agent/status`, {
+            cache: "no-store",
+            signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined
+          });
+          if (stRes.ok) {
+            const stData = await stRes.json().catch(() => null);
+            if (stData && stData.agent && stData.agent.state === "bootstrapping") {
+              agentBootstrapping = true;
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
 
-      if (agentSettled) {
+      if (!agentBootstrapping) {
         try {
           const probe = await fetch("/", {
             cache: "no-store",
@@ -5606,6 +5610,7 @@ async function init() {
   initPluginUpdateControls();
   renderPluginUpdateButton();
   checkPluginUpdate();
+  initAgentConnectControls();
 
   try {
     if (state.hasApiKey) localStorage.setItem(STORAGE_KEYS.HAD_KEY_HINT, "1");
@@ -5640,4 +5645,266 @@ async function init() {
   }
 }
 
-document.addEventListener("DOMContentLoaded", init);
+let agentConnectActiveTab = "antigravity";
+let agentProvidersCache = [];
+
+const AGENT_SETUP_GUIDES = {
+  antigravity: {
+    steps: [
+      "Установите Antigravity CLI (<code>agy</code>) так, чтобы команда <code>agy</code> была доступна в терминале.",
+      "Выполните вход в ваш аккаунт Antigravity через приложение или CLI.",
+      "Нажмите <b>«Проверить снова»</b> ниже — статус сменится на <b>Подключён</b>.",
+      "После запуска пода откройте чат <b>Comfy Agent</b> и выберите <code>Antigravity</code>, модель и уровень reasoning под полем ввода.",
+    ],
+    cmd: "agy models",
+  },
+  codex: {
+    steps: [
+      "Установите официальный OpenAI Codex CLI: <code>npm install -g @openai/codex</code>.",
+      "Войдите под вашей подпиской ChatGPT Plus / Pro: запустите команду ниже в терминале (токены сохранятся в <code>~/.codex/auth.json</code>).",
+      "Нажмите <b>«Проверить снова»</b> ниже и убедитесь, что статус — <b>Подключён</b>.",
+      "В открытом поде выберите <code>Codex</code> под окном ввода <b>Comfy Agent</b> — платить за API отдельно не нужно.",
+    ],
+    cmd: "codex login",
+  },
+  claude: {
+    steps: [
+      "Установите Claude Code CLI: <code>npm install -g @anthropic-ai/claude-code</code>.",
+      "Авторизуйтесь по вашей подписке Claude Pro / Max командой <code>claude</code> в терминале.",
+      "Нажмите <b>«Проверить снова»</b> — после авторизации бэкенд станет активным.",
+      "В чате <b>Comfy Agent</b> выберите <code>Claude Code</code> под строкой ввода.",
+    ],
+    cmd: "claude",
+  },
+  opencode: {
+    steps: [
+      "Установите OpenCode CLI и настройте хотя бы одного провайдера / модель.",
+      "Проверьте список доступных моделей командой ниже в терминале.",
+      "Нажмите <b>«Проверить снова»</b> ниже — в <b>Comfy Agent</b> подтянутся все модели из <code>opencode models</code>.",
+    ],
+    cmd: "opencode models",
+  },
+  local_openai: {
+    steps: [
+      "Запустите локальный LLM-сервер с поддержкой OpenAI API: <b>Ollama</b> (порт <code>11434</code>) или <b>LM Studio</b> (порт <code>1234</code>).",
+      "Убедитесь, что в сервере загружена модель (лучше с поддержкой vision, если отправляете изображения).",
+      "Нажмите <b>«Проверить снова»</b> ниже и выберите <code>Local</code> в <b>Comfy Agent</b>.",
+    ],
+    cmd: "ollama serve",
+  },
+};
+
+function renderAgentConnectModal() {
+  const badgeEl = document.getElementById("agent-status-badge");
+  const detailEl = document.getElementById("agent-status-detail");
+  const stepsEl = document.getElementById("agent-steps-list");
+  const cmdWrap = document.getElementById("agent-cmd-wrap");
+  const cmdEl = document.getElementById("agent-cmd-code");
+  const copyBtn = document.getElementById("agent-copy-cmd-btn");
+  if (!stepsEl || !badgeEl) return;
+
+  for (const btn of document.querySelectorAll(".agent-tab[data-agent-tab]")) {
+    const active = btn.getAttribute("data-agent-tab") === agentConnectActiveTab;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+
+  const prov = agentProvidersCache.find((p) => p && p.id === agentConnectActiveTab) || null;
+  const ready = Boolean(prov && (prov.ready || prov.available));
+  badgeEl.classList.toggle("is-ready", ready);
+  badgeEl.textContent = prov ? (ready ? "Подключён" : "Не настроен") : "Проверка...";
+  if (detailEl) {
+    detailEl.textContent = prov && prov.reason ? prov.reason : "";
+  }
+
+  const guide = AGENT_SETUP_GUIDES[agentConnectActiveTab] || AGENT_SETUP_GUIDES.antigravity;
+  stepsEl.replaceChildren();
+  for (const htmlStep of guide.steps) {
+    const li = document.createElement("li");
+    li.innerHTML = htmlStep;
+    stepsEl.appendChild(li);
+  }
+
+  const hasCmd = Boolean(guide.cmd);
+  if (cmdWrap) cmdWrap.hidden = !hasCmd;
+  if (cmdEl) cmdEl.textContent = guide.cmd || "";
+  if (copyBtn) copyBtn.hidden = !hasCmd;
+}
+
+async function fetchAgentProvidersForModal(forceRefresh = false) {
+  const url = forceRefresh
+    ? `${BRIDGE_BASE}/llm/providers?refresh=1`
+    : `${BRIDGE_BASE}/llm/providers`;
+  try {
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data && data.ok && Array.isArray(data.providers)) {
+      agentProvidersCache = data.providers;
+      if (!agentProvidersCache.some((p) => p.id === agentConnectActiveTab && (p.ready || p.available))) {
+        const firstReady = agentProvidersCache.find((p) => p.ready || p.available);
+        if (firstReady) agentConnectActiveTab = firstReady.id;
+      }
+      renderAgentConnectModal();
+    }
+  } catch {}
+}
+
+function initAgentConnectControls() {
+  const openBtn = document.getElementById("agent-connect-open-btn");
+  const modalEl = document.getElementById("agent-connect-modal");
+  const closeBtn = document.getElementById("agent-modal-close");
+  const cancelBtn = document.getElementById("agent-modal-cancel");
+  const refreshBtn = document.getElementById("agent-refresh-btn");
+  const copyBtn = document.getElementById("agent-copy-cmd-btn");
+
+  if (modalEl) {
+    const closeModal = () => {
+      modalEl.hidden = true;
+    };
+    const openModal = async () => {
+      renderAgentConnectModal();
+      modalEl.hidden = false;
+      await fetchAgentProvidersForModal(false);
+    };
+    openBtn?.addEventListener("click", openModal);
+    closeBtn?.addEventListener("click", closeModal);
+    cancelBtn?.addEventListener("click", closeModal);
+    modalEl.addEventListener("click", (e) => {
+      if (e.target === modalEl) closeModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !modalEl.hidden) closeModal();
+    });
+  }
+
+  for (const btn of document.querySelectorAll(".agent-tab[data-agent-tab]")) {
+    btn.addEventListener("click", () => {
+      const nextTab = btn.getAttribute("data-agent-tab");
+      if (nextTab && AGENT_SETUP_GUIDES[nextTab]) {
+        agentConnectActiveTab = nextTab;
+        renderAgentConnectModal();
+      }
+    });
+  }
+
+  refreshBtn?.addEventListener("click", async () => {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "Проверяем...";
+    try {
+      await fetchAgentProvidersForModal(true);
+    } finally {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "Проверить снова";
+    }
+  });
+
+  copyBtn?.addEventListener("click", async () => {
+    const cmd = document.getElementById("agent-cmd-code")?.textContent || "";
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      copyBtn.textContent = "Скопировано ✓";
+      setTimeout(() => {
+        copyBtn.textContent = "Скопировать команду";
+      }, 1800);
+    } catch {}
+  });
+}
+
+/* ==========================================================================
+   Comfy Desktop Template / Recent Workflow Pending Launch Receiver
+   ========================================================================== */
+
+function updatePendingLaunchBanner(pending, name) {
+  const banner = document.getElementById("pending-launch-banner");
+  const textEl = document.getElementById("pending-launch-text");
+  if (!banner || !textEl) return;
+  if (!pending) {
+    banner.hidden = true;
+    banner.style.display = "none";
+    return;
+  }
+  const label = name ? String(name) : "Выбранный шаблон / workflow";
+  textEl.textContent = `Ожидает открытия на поде после деплоя: ${label}`;
+  banner.hidden = false;
+  banner.style.display = "flex";
+}
+
+async function queuePendingWorkflowLaunch(kind, payload, name) {
+  try {
+    const res = await fetch(`${BRIDGE_BASE}/pending_launch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind, payload, name: name || "" }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data && data.connected) {
+      window.location.replace("/");
+      return { ok: true, connected: true };
+    }
+    updatePendingLaunchBanner(true, name);
+    return { ok: Boolean(res.ok), connected: false };
+  } catch (err) {
+    console.warn("[RunPod-Desktop] pending_launch error:", err);
+    return { ok: false, connected: false };
+  }
+}
+
+function installDeployerComfyAppShim() {
+  if (window.app && typeof window.app.loadGraphData === "function") return;
+  const appShim = {
+    graph: {
+      clear() {},
+      configure() {},
+    },
+    canvas: {
+      draw() {},
+      setDirty() {},
+    },
+    async loadGraphData(graphData, _clean = true, _restore = true, workflowName = "") {
+      await queuePendingWorkflowLaunch("graph", graphData, workflowName || "");
+    },
+    async loadApiJson(apiData, workflowName = "") {
+      await queuePendingWorkflowLaunch("api", apiData, workflowName || "");
+    },
+    workflows: {
+      async loadWorkflow(path) {
+        await queuePendingWorkflowLaunch("path", path, path || "");
+      },
+      async getWorkflowByPath(path) {
+        await queuePendingWorkflowLaunch("path", path, path || "");
+        return null;
+      },
+    },
+  };
+  window.app = appShim;
+  window.comfyAPI = window.comfyAPI || {};
+  window.comfyAPI.app = window.comfyAPI.app || {};
+  window.comfyAPI.app.app = appShim;
+}
+
+installDeployerComfyAppShim();
+
+async function initPendingLaunchBanner() {
+  const clearBtn = document.getElementById("pending-launch-clear");
+  clearBtn?.addEventListener("click", async () => {
+    try {
+      await fetch(`${BRIDGE_BASE}/pending_launch`, { method: "DELETE" });
+    } catch {}
+    updatePendingLaunchBanner(false, "");
+  });
+  try {
+    const res = await fetch(`${BRIDGE_BASE}/pending_launch`, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json().catch(() => null);
+    if (data && data.pending) {
+      updatePendingLaunchBanner(true, data.name || "");
+    }
+  } catch {}
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  init();
+  initPendingLaunchBanner();
+});
