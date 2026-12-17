@@ -12,7 +12,7 @@ import re
 import tempfile
 import zlib
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlparse
 
 import aiohttp
@@ -304,6 +304,8 @@ class PodProxy:
         ws_origin_builder: Callable[[str], str] = build_pod_ws_origin,
         on_ws_text: Optional[Callable[[str, str], None]] = None,
         agent_key_provider: Optional[Callable[[], str]] = None,
+        agent_key_waiter: Optional[Callable[[], Awaitable[str]]] = None,
+        on_agent_auth_error: Optional[Callable[[], Any]] = None,
         on_agent_turn_activity: Optional[Callable[[str], None]] = None,
         app_prompt_bridge: Optional[Any] = None,
         catalog_index_provider: Optional[Callable[[], dict[str, dict[str, str]]]] = None,
@@ -314,6 +316,8 @@ class PodProxy:
         self._ws_origin_builder = ws_origin_builder
         self._on_ws_text = on_ws_text
         self._agent_key_provider = agent_key_provider
+        self._agent_key_waiter = agent_key_waiter
+        self._on_agent_auth_error = on_agent_auth_error
         self._on_agent_turn_activity = on_agent_turn_activity
         self._app_prompt_bridge = app_prompt_bridge
         self._catalog_index_provider = catalog_index_provider
@@ -328,6 +332,14 @@ class PodProxy:
         self._ext_prefetch_sem = asyncio.Semaphore(32)
         self._ext_prefetch_tasks: set[asyncio.Task[None]] = set()
         self._client_ws_by_id: dict[str, set[web.WebSocketResponse]] = {}
+
+    async def _resolve_agent_key(self) -> str:
+        """Return cached agent key or await in-flight pod key resolution briefly."""
+        agent_key = str(self._agent_key_provider() or "").strip() if self._agent_key_provider is not None else ""
+        if not agent_key and self._agent_key_waiter is not None:
+            with contextlib.suppress(Exception):
+                agent_key = str(await self._agent_key_waiter() or "").strip()
+        return agent_key
 
     async def broadcast_app_ws(self, client_id: str, payload: dict[str, Any]) -> None:
         """Broadcast a synthetic ComfyUI WS event to matching or all connected App WebSocket(s)."""
@@ -863,8 +875,8 @@ class PodProxy:
         )
         if token and not any(k.lower() == "authorization" for k in headers):
             headers["Authorization"] = f"Bearer {token}"
-        if is_agent_route and self._agent_key_provider is not None:
-            agent_key = str(self._agent_key_provider() or "").strip()
+        if is_agent_route and (self._agent_key_provider is not None or self._agent_key_waiter is not None):
+            agent_key = await self._resolve_agent_key()
             if agent_key:
                 headers["X-RP-Agent-Key"] = agent_key
 
@@ -1108,6 +1120,11 @@ class PodProxy:
                                 path=request.path,
                                 clear_cache=clear_cache,
                             )
+                            for k in list(resp_headers.keys()):
+                                if k.lower() == "content-type":
+                                    del resp_headers[k]
+                            if is_app_queue_req or is_app_history_req:
+                                resp_headers["Cache-Control"] = "no-store"
                             return web.json_response(parsed_json, status=200, headers=resp_headers)
                     resp_headers = self._build_response_headers(
                         upstream_resp.headers,
@@ -1117,6 +1134,15 @@ class PodProxy:
                         clear_cache=clear_cache,
                     )
                     return web.Response(status=upstream_resp.status, headers=resp_headers, body=raw_body)
+
+                if (
+                    is_app_queue_req
+                    and app_bridge is not None
+                    and app_bridge.has_downloading_jobs()
+                    and upstream_resp.status != 200
+                ):
+                    fallback_q = app_bridge.augment_queue_response({"queue_running": [], "queue_pending": []})
+                    return web.json_response(fallback_q, status=200, headers={"Cache-Control": "no-store"})
 
                 if (is_extensions_list or is_global_subgraphs_list) and upstream_resp.status == 200:
                     raw_body = await upstream_resp.read()
@@ -1217,6 +1243,9 @@ class PodProxy:
                         self._on_agent_turn_activity(request.path)
                 return stream_resp
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            if is_app_queue_req and app_bridge is not None and app_bridge.has_downloading_jobs():
+                fallback_q = app_bridge.augment_queue_response({"queue_running": [], "queue_pending": []})
+                return web.json_response(fallback_q, status=200, headers={"Cache-Control": "no-store"})
             if is_root_html:
                 return self._reconnecting_response(status=503)
             return web.Response(status=502, text=f"Upstream pod error: {exc}")
@@ -1253,8 +1282,8 @@ class PodProxy:
             ws_headers["X-API-KEY"] = request.headers["X-API-KEY"]
 
         is_agent_route = _is_agent_route(request.path)
-        if is_agent_route and self._agent_key_provider is not None:
-            agent_key = str(self._agent_key_provider() or "").strip()
+        if is_agent_route and (self._agent_key_provider is not None or self._agent_key_waiter is not None):
+            agent_key = await self._resolve_agent_key()
             if agent_key:
                 ws_headers["X-RP-Agent-Key"] = agent_key
 
@@ -1338,6 +1367,14 @@ class PodProxy:
                 if not client_ws.closed:
                     await client_ws.close()
                 return client_ws
+        except aiohttp.WSServerHandshakeError as exc:
+            if is_agent_route and exc.status == 403 and self._on_agent_auth_error is not None:
+                with contextlib.suppress(Exception):
+                    self._on_agent_auth_error()
+            if client_ws is not None and not client_ws.closed:
+                await client_ws.close(code=1013, message=b"Upstream WebSocket unavailable")
+                return client_ws
+            return web.Response(status=503, text="Upstream WebSocket unavailable")
         except (aiohttp.ClientError, asyncio.TimeoutError):
             if client_ws is not None and not client_ws.closed:
                 await client_ws.close(code=1013, message=b"Upstream WebSocket unavailable")

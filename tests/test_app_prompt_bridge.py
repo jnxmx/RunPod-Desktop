@@ -63,6 +63,70 @@ class AppPromptBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("wan2.1_t2v.safetensors", choices)
         self.assertNotIn("unrelated_lora.safetensors", choices)
 
+    def test_augment_single_node_object_info_supports_v3_combo_schemas(self) -> None:
+        catalog = {
+            "birefnet.safetensors": {
+                "directory": "background_removal",
+                "url": "https://huggingface.co/Comfy-Org/BiRefNet/resolve/main/birefnet.safetensors",
+            },
+            "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors": {
+                "directory": "latent_upscale_models",
+                "url": "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+            },
+            "qwen3.5_9b_w4a8_gptq.safetensors": {
+                "directory": "text_encoders",
+                "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+            },
+        }
+        bg_upstream = {
+            "LoadBackgroundRemovalModel": {
+                "input": {
+                    "required": {
+                        "bg_removal_name": ["COMBO", {"options": []}],
+                    }
+                }
+            }
+        }
+        up_upstream = {
+            "LatentUpscaleModelLoader": {
+                "input": {
+                    "required": {
+                        "model_name": ["COMBO", {"options": []}],
+                    }
+                }
+            }
+        }
+        ltx_upstream = {
+            "LTXAVTextEncoderLoader": {
+                "input": {
+                    "required": {
+                        "text_encoder": ["COMBO", {"options": ["other.safetensors"]}],
+                    }
+                }
+            }
+        }
+        bg_aug = app_prompt_bridge.augment_single_node_object_info(
+            "LoadBackgroundRemovalModel", bg_upstream, catalog
+        )
+        up_aug = app_prompt_bridge.augment_single_node_object_info(
+            "LatentUpscaleModelLoader", up_upstream, catalog
+        )
+        ltx_aug = app_prompt_bridge.augment_single_node_object_info(
+            "LTXAVTextEncoderLoader", ltx_upstream, catalog
+        )
+        self.assertEqual(
+            bg_aug["LoadBackgroundRemovalModel"]["input"]["required"]["bg_removal_name"][1]["options"],
+            ["birefnet.safetensors"],
+        )
+        self.assertEqual(
+            up_aug["LatentUpscaleModelLoader"]["input"]["required"]["model_name"][1]["options"],
+            ["ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"],
+        )
+        self.assertIn(
+            "qwen3.5_9b_w4a8_gptq.safetensors",
+            ltx_aug["LTXAVTextEncoderLoader"]["input"]["required"]["text_encoder"][1]["options"],
+        )
+
     async def test_virtual_prompt_download_and_id_translation(self) -> None:
         ws_events: list[tuple[str, dict]] = []
         poll_calls = 0

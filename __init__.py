@@ -88,8 +88,12 @@ def create_bridge_middleware(
     else:
         proxy = PodProxy(
             agent_key_provider=agent_mgr.get_agent_key,
+            agent_key_waiter=agent_mgr.wait_for_agent_key,
+            on_agent_auth_error=lambda: agent_mgr.trigger_refresh(force_key_refresh=True),
             on_agent_turn_activity=lambda _p: agent_mgr.schedule_chat_sync(),
         )
+    if getattr(api, "pod_proxy", None) is None:
+        api.pod_proxy = proxy
 
     if getattr(proxy, "_app_prompt_bridge", None) is None:
         proxy._app_prompt_bridge = AppPromptBridge()
@@ -151,6 +155,14 @@ def create_bridge_middleware(
                     token=h_token,
                     clear_cache=False,
                 )
+            if (
+                app_bridge is not None
+                and app_bridge.has_downloading_jobs()
+                and request.method == "GET"
+                and path in ("/queue", "/api/queue")
+            ):
+                fallback_q = app_bridge.augment_queue_response({"queue_running": [], "queue_pending": []})
+                return web.json_response(fallback_q, status=200, headers={"Cache-Control": "no-store"})
 
         # Deployer mode: never expose or run ComfyUI agent locally
         if _is_agent_route(path):
@@ -230,11 +242,14 @@ def _install_on_comfy_server() -> None:
     cloud_agent_manager = CloudAgentManager()
     proxy = PodProxy(
         agent_key_provider=cloud_agent_manager.get_agent_key,
+        agent_key_waiter=cloud_agent_manager.wait_for_agent_key,
+        on_agent_auth_error=lambda: cloud_agent_manager.trigger_refresh(force_key_refresh=True),
         on_agent_turn_activity=lambda _p: cloud_agent_manager.schedule_chat_sync(),
     )
     api = BridgeAPI(
         runpod_client=client,
         cloud_agent_manager=cloud_agent_manager,
+        pod_proxy=proxy,
     )
     middleware, _, _ = create_bridge_middleware(
         bridge_api=api,

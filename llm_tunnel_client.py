@@ -41,10 +41,23 @@ class LLMTunnelClient:
         self._runner_task: Optional[asyncio.Task[None]] = None
         self._active_requests: dict[str, asyncio.Task[None]] = {}
         self._send_lock = asyncio.Lock()
+        self._nudge_event = asyncio.Event()
 
     @property
     def is_connected(self) -> bool:
         return self._connected
+
+    def is_same_target(self, pod_id: str, port: int, token: str, agent_key: str) -> bool:
+        return (
+            self._pod_id == pod_id
+            and self._port == port
+            and self._token == token
+            and self._agent_key == agent_key
+        )
+
+    def nudge(self) -> None:
+        """Wake reconnect backoff immediately when ComfyUI on pod finishes rebooting."""
+        self._nudge_event.set()
 
     def _set_connected(self, value: bool) -> None:
         if self._connected != value:
@@ -207,5 +220,9 @@ class LLMTunnelClient:
                     req_task.cancel()
                 self._active_requests.clear()
 
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2.0, 15.0)
+            self._nudge_event.clear()
+            try:
+                await asyncio.wait_for(self._nudge_event.wait(), timeout=backoff)
+                backoff = 1.0
+            except asyncio.TimeoutError:
+                backoff = min(backoff * 2.0, 15.0)

@@ -303,12 +303,13 @@ async function connectToPod(ctrl, port) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${res.status}`);
     }
-    // Wait briefly only while legacy pod agent bootstrap is running, plus pod root readiness
+    // Wait briefly for agent key check / legacy pod bootstrap, then pod root readiness
     const startTs = Date.now();
-    const bootstrapDeadline = startTs + 20000;
+    const checkDeadline = startTs + 6000;
+    const bootstrapDeadline = startTs + 25000;
     const deadline = startTs + 35000;
     while (Date.now() < deadline) {
-      let agentBootstrapping = false;
+      let agentPreparing = false;
       if (Date.now() < bootstrapDeadline) {
         try {
           const stRes = await fetch(`${BRIDGE_BASE}/cloud_agent/status`, {
@@ -317,14 +318,15 @@ async function connectToPod(ctrl, port) {
           });
           if (stRes.ok) {
             const stData = await stRes.json().catch(() => null);
-            if (stData && stData.agent && stData.agent.state === "bootstrapping") {
-              agentBootstrapping = true;
+            const ag = stData && stData.agent;
+            if (ag && (ag.state === "bootstrapping" || (ag.state === "checking" && Date.now() < checkDeadline))) {
+              agentPreparing = true;
             }
           }
         } catch {}
       }
 
-      if (!agentBootstrapping) {
+      if (!agentPreparing) {
         try {
           const probe = await fetch("/", {
             cache: "no-store",
@@ -335,7 +337,7 @@ async function connectToPod(ctrl, port) {
           }
         } catch {}
       }
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, 400));
     }
     window.location.reload();
   } catch (err) {

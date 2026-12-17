@@ -17,7 +17,7 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterable, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 try:
     import yaml  # type: ignore
@@ -40,6 +40,7 @@ STANDARD_MODEL_SUBDIRS: tuple[str, ...] = (
     "audio_encoders",
     "model_patches",
     "latent_upscale_models",
+    "background_removal",
     "photomaker",
     "ipadapter",
     "sams",
@@ -319,14 +320,27 @@ def discover_catalog_models_from_desktop_cache(
     return [(meta["directory"], name, meta["url"]) for name, meta in sorted(found.items())]
 
 
-_APP_CONST_URL_RE = re.compile(r"\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(['\"])(https?://[^'\"]+)\2")
+_APP_CONST_STR_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(['\"])([^'\"\n]+)\2"
+)
+_APP_CONST_OBJ_OPEN_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{"
+)
+_OBJ_PROP_STR_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(['\"])([^'\"\n]+)\2")
 _APP_CONST_REPO_RE = re.compile(
     r"\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(['\"])([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)\2"
 )
 _APP_FOLDER_RE = re.compile(r"\bfolder\s*:\s*(['\"])([^'\"]+)\1")
 _APP_NAME_RE = re.compile(r"\bname\s*:\s*(['\"])([^'\"]+)\1")
+_APP_NAME_IDENT_RE = re.compile(r"\bname\s*:\s*([A-Za-z_][A-Za-z0-9_.]*)\b")
 _APP_URL_TEMPLATE_RE = re.compile(r"\burl\s*:\s*`([^`]+)`")
 _APP_URL_QUOTED_RE = re.compile(r"\burl\s*:\s*(['\"])([^'\"]+)\1")
+_APP_URL_IDENT_RE = re.compile(r"\burl\s*:\s*([A-Za-z_][A-Za-z0-9_.]*)\b")
+_APP_KINDS_ENTRY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\[\s*(['\"])([^'\"]+)\2")
+_APP_FILE_OF_CALL_RE = re.compile(
+    r"\bfileOf\s*\(\s*(['\"])([A-Za-z_][A-Za-z0-9_]*)\1\s*,\s*(?:`([^`]+)`|(['\"])([^'\"]+)\4)",
+    re.S,
+)
 _APP_WEIGHTS_CALL_RE = re.compile(
     r"\bweights\s*\(\s*(?:(['\"])([^'\"]+)\1|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*(['\"])([^'\"]+)\4\s*,\s*(['\"])([^'\"]+)\6\s*\)"
 )
@@ -338,12 +352,74 @@ _APP_ANIMA_CALL_RE = re.compile(
 )
 _APP_SPLIT_LINE_RE = re.compile(r"[^\n]*split_files/[^\n]*")
 _APP_REL_JS_IMPORT_RE = re.compile(
-    r"""(?:from\s+|import\s*\(\s*|src\s*=\s*)(['"])(\./[^'"\s)]+?\.js(?:\?[^'"\s)]*)?)\1"""
+    r"""(?:from\s+|import\s*\(\s*|src\s*=\s*)(['"])((?:\./|/apps/)[^'"\s)]+?\.m?js(?:\?[^'"\s)]*)?)\1"""
 )
-_TEMPLATE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_TEMPLATE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_.]*)\}")
 _MODEL_FILE_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx", ".sft")
 _APPS_SYNC_TTL_S = 12 * 3600
-_APPS_SYNC_VERSION = "v2"
+_APPS_SYNC_VERSION = "v3"
+_DEFAULT_FILE_OF_KINDS: dict[str, str] = {
+    "unet": "diffusion_models",
+    "text": "text_encoders",
+    "ltxText": "text_encoders",
+    "vae": "vae",
+    "lora": "loras",
+    "ckpt": "checkpoints",
+    "upscaler": "latent_upscale_models",
+}
+
+
+def _extract_brace_block_from_open(text: str, open_brace_idx: int, max_scan: int = 4000) -> str:
+    """Return contents inside balanced {...} starting at open_brace_idx."""
+    n = len(text)
+    if open_brace_idx < 0 or open_brace_idx >= n or text[open_brace_idx] != "{":
+        return ""
+    depth = 0
+    limit_right = min(n, open_brace_idx + max_scan)
+    for i in range(open_brace_idx, limit_right):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace_idx + 1 : i]
+    return ""
+
+
+def _top_level_object_body(block: str) -> str:
+    """Replace nested {...} inside an object literal with spaces so only depth-1 props remain."""
+    out: list[str] = []
+    depth = 0
+    for ch in block:
+        if ch == "{":
+            depth += 1
+            out.append(" ")
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        else:
+            out.append(" ")
+    return "".join(out)
+
+
+def _extract_js_string_consts(source_text: str) -> dict[str, str]:
+    """Extract top-level string constants and shallow object string properties from JS source."""
+    consts: dict[str, str] = {}
+    for m in _APP_CONST_STR_RE.finditer(source_text):
+        consts[m.group(1)] = m.group(3)
+    for m_obj in _APP_CONST_OBJ_OPEN_RE.finditer(source_text):
+        obj_name = m_obj.group(1)
+        block = _extract_brace_block_from_open(source_text, m_obj.end() - 1)
+        if not block:
+            continue
+        flat = _top_level_object_body(block)
+        for m_prop in _OBJ_PROP_STR_RE.finditer(flat):
+            consts[f"{obj_name}.{m_prop.group(1)}"] = m_prop.group(3)
+    return consts
 
 
 def _extract_enclosing_object_block(text: str, pos: int, max_scan: int = 1200) -> str:
@@ -381,9 +457,7 @@ def parse_app_page_models(source_text: str) -> list[tuple[str, str, str]]:
     if not isinstance(source_text, str) or not source_text:
         return []
 
-    const_map: dict[str, str] = {}
-    for m in _APP_CONST_URL_RE.finditer(source_text):
-        const_map[m.group(1)] = m.group(3)
+    str_consts = _extract_js_string_consts(source_text)
 
     repo_map: dict[str, str] = {}
     for m in _APP_CONST_REPO_RE.finditer(source_text):
@@ -395,6 +469,13 @@ def parse_app_page_models(source_text: str) -> list[tuple[str, str, str]]:
         for var_name, repo_val in repo_map.items():
             if re.search(rf"\b{re.escape(var_name)}\b", line) or repo_val in line:
                 split_repos.add(repo_val)
+
+    kinds_map: dict[str, str] = dict(_DEFAULT_FILE_OF_KINDS)
+    m_kinds = re.search(r"\bKINDS\s*=\s*\{", source_text)
+    if m_kinds:
+        k_block = _extract_brace_block_from_open(source_text, m_kinds.end() - 1)
+        for mk in _APP_KINDS_ENTRY_RE.finditer(k_block):
+            kinds_map[mk.group(1)] = mk.group(3).strip()
 
     found: dict[str, tuple[str, str, str]] = {}
 
@@ -409,31 +490,54 @@ def parse_app_page_models(source_text: str) -> list[tuple[str, str, str]]:
         if prev is None or (resolved_url and not prev[2]):
             found[filename] = (directory, filename, resolved_url)
 
+    def _resolve_template(raw_url: str) -> str:
+        expanded = _TEMPLATE_VAR_RE.sub(
+            lambda vm: str_consts.get(vm.group(1), vm.group(0)),
+            raw_url.strip(),
+        )
+        return "" if "${" in expanded else expanded
+
     for m_folder in _APP_FOLDER_RE.finditer(source_text):
         block = _extract_enclosing_object_block(source_text, m_folder.start())
         if not block:
             continue
-        m_name = _APP_NAME_RE.search(block)
-        if not m_name:
-            continue
         directory = m_folder.group(2).strip()
-        filename = m_name.group(2).strip()
+
+        filename = ""
+        m_name = _APP_NAME_RE.search(block)
+        if m_name:
+            filename = m_name.group(2).strip()
+        else:
+            m_name_id = _APP_NAME_IDENT_RE.search(block)
+            if m_name_id:
+                filename = str_consts.get(m_name_id.group(1), "").strip()
+        if not filename:
+            continue
 
         resolved_url = ""
         m_tmpl = _APP_URL_TEMPLATE_RE.search(block)
         m_quot = _APP_URL_QUOTED_RE.search(block)
         if m_tmpl:
-            raw_url = m_tmpl.group(1).strip()
-            resolved_url = _TEMPLATE_VAR_RE.sub(
-                lambda vm: const_map.get(vm.group(1), vm.group(0)),
-                raw_url,
-            )
-            if "${" in resolved_url:
-                resolved_url = ""
+            resolved_url = _resolve_template(m_tmpl.group(1))
         elif m_quot:
             resolved_url = m_quot.group(2).strip()
+        else:
+            m_url_id = _APP_URL_IDENT_RE.search(block)
+            if m_url_id:
+                resolved_url = str_consts.get(m_url_id.group(1), "").strip()
 
         _record(directory, filename, resolved_url)
+
+    for m_f in _APP_FILE_OF_CALL_RE.finditer(source_text):
+        kind = m_f.group(2).strip()
+        raw_url = m_f.group(3) if m_f.group(3) is not None else (m_f.group(5) or "")
+        resolved_url = _resolve_template(raw_url)
+        if not resolved_url or not resolved_url.startswith(("http://", "https://")):
+            continue
+        folder = kinds_map.get(kind, "")
+        filename = resolved_url.split("?", 1)[0].rsplit("/", 1)[-1].strip()
+        if folder and filename:
+            _record(folder, filename, resolved_url)
 
     for m_w in _APP_WEIGHTS_CALL_RE.finditer(source_text):
         repo_lit, repo_var, folder, filename = m_w.group(2), m_w.group(3), m_w.group(5).strip(), m_w.group(7).strip()
@@ -515,6 +619,8 @@ def discover_models_from_apps_catalog(
             return None
 
     for page_url in pages:
+        page_path = urlparse(page_url).path
+        app_dir_path = (page_path.rsplit("/", 1)[0] + "/") if "/" in page_path else "/apps/"
         queue: list[tuple[str, int]] = [(page_url, 0)]
         visited: set[str] = set()
         while queue and len(visited) < 25:
@@ -532,6 +638,10 @@ def discover_models_from_apps_catalog(
             if depth < 2:
                 for m_imp in _APP_REL_JS_IMPORT_RE.finditer(text):
                     rel_ref = m_imp.group(2)
+                    if rel_ref.startswith("/apps/lib/") or rel_ref.startswith("/apps/ui/"):
+                        continue
+                    if not (rel_ref.startswith("./") or rel_ref.startswith(app_dir_path)):
+                        continue
                     child_url = urljoin(cur_url, rel_ref)
                     if child_url not in visited:
                         queue.append((child_url, depth + 1))

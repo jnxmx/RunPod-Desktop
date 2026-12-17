@@ -356,6 +356,10 @@ class BridgeAndProxyRoutingTests(unittest.IsolatedAsyncioTestCase):
                     res_js = await client.get(f"/__rp_bridge/{script}")
                     self.assertEqual(res_js.status, 200)
                     self.assertIn("javascript", res_js.headers.get("Content-Type", ""))
+                    if script == "agent_model_selector.js":
+                        js_txt = await res_js.text()
+                        self.assertIn("model-run-chevron", js_txt)
+                        self.assertIn("run-mode-chevron", js_txt)
 
                 # 3) Provider discovery & selection
                 res_prov = await client.get("/__rp_bridge/llm/providers")

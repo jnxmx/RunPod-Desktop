@@ -16,6 +16,7 @@
   var LEGACY_BAR_ID = "rp-agent-model-bar";
   var POP_ID = "rp-agent-model-pop";
   var STYLE_ID = "rp-agent-model-bar-style";
+  var CHEVRON_SELECTOR = '[data-testid="model-run-chevron"], [data-testid="run-mode-chevron"]';
   var TIER_ORDER = ["low", "medium", "high", "xhigh"];
   var TIER_LABELS = {
     "": "Auto",
@@ -273,12 +274,12 @@
   }
 
   function findInlineMountAnchor(box) {
-    var chev = box.querySelector('[data-testid="run-mode-chevron"]');
+    var chev = box.querySelector(CHEVRON_SELECTOR);
     var runModeBtn = chev ? chev.closest("button") : null;
     if (runModeBtn && runModeBtn.parentElement) {
       return { parent: runModeBtn.parentElement, refBtn: runModeBtn };
     }
-    var sendBtn = box.querySelector('button[aria-label="Send"], button[data-testid="send-button"]');
+    var sendBtn = box.querySelector('button[aria-label="Send"], button[aria-label="Stop"], button[data-testid="send-button"]');
     if (sendBtn && sendBtn.parentElement) {
       return { parent: sendBtn.parentElement, refBtn: sendBtn };
     }
@@ -483,7 +484,7 @@
       var chevIdx = -1;
       var kids = Array.prototype.slice.call(runModeBtn.children);
       for (var i = 0; i < kids.length; i++) {
-        if (kids[i].matches && (kids[i].matches('[data-testid="run-mode-chevron"]') || kids[i].querySelector('[data-testid="run-mode-chevron"]'))) {
+        if (kids[i].matches && (kids[i].matches(CHEVRON_SELECTOR) || kids[i].querySelector(CHEVRON_SELECTOR))) {
           chevIdx = i;
           break;
         }
@@ -504,23 +505,47 @@
       }
     }
 
-    var popovers = document.querySelectorAll('[role="dialog"], [data-radix-popper-content-wrapper], .agent-scope');
+    var popovers = document.querySelectorAll('[data-radix-popper-content-wrapper], [data-reka-popper-content-wrapper], [role="menu"], [role="dialog"]');
     for (var p = 0; p < popovers.length; p++) {
       var pop = popovers[p];
       if (!pop || pop.id === POP_ID || (pop.closest && pop.closest("#" + POP_ID))) continue;
-      var text = pop.textContent || "";
-      if (text.indexOf("Model") === -1 || (text.indexOf("Run permissions") === -1 && text.indexOf("Ask first") === -1)) {
-        continue;
-      }
+      if (pop.querySelector && pop.querySelector('[data-testid="composer-input-box"]')) continue;
       var container = pop;
-      var wrapperKids = pop.querySelectorAll ? Array.prototype.slice.call(pop.children) : [];
-      if (wrapperKids.length === 1 && wrapperKids[0].children && wrapperKids[0].children.length >= 2) {
-        container = wrapperKids[0];
+      if (pop.matches && pop.matches('[role="menu"]')) {
+        container = pop;
+      } else {
+        var menuEl = pop.querySelector ? pop.querySelector('[role="menu"]') : null;
+        if (menuEl) {
+          container = menuEl;
+        } else {
+          var wrapperKids = pop.children ? Array.prototype.slice.call(pop.children) : [];
+          if (wrapperKids.length === 1 && wrapperKids[0].children && wrapperKids[0].children.length >= 2) {
+            container = wrapperKids[0];
+          }
+        }
       }
+      var text = container.textContent || "";
+      var hasRunPerms =
+        text.indexOf("Run permissions") !== -1 ||
+        text.indexOf("Ask before running") !== -1 ||
+        text.indexOf("Ask first") !== -1 ||
+        text.indexOf("Auto-run") !== -1;
+      if (!hasRunPerms) continue;
+      var hasModelSection =
+        (container.querySelector && !!container.querySelector('[role="separator"]')) ||
+        text.indexOf("Model") !== -1 ||
+        text.indexOf("Recommended") !== -1;
+      if (!hasModelSection) continue;
+
       var secChildren = Array.prototype.slice.call(container.children || []);
       for (var s = 0; s < secChildren.length; s++) {
         var childText = (secChildren[s].textContent || "").trim();
-        if (childText.indexOf("Run permissions") !== -1 || childText.indexOf("Ask first") !== -1 || childText.indexOf("Auto-run") !== -1) {
+        if (
+          childText.indexOf("Run permissions") !== -1 ||
+          childText.indexOf("Ask before running") !== -1 ||
+          childText.indexOf("Ask first") !== -1 ||
+          childText.indexOf("Auto-run") !== -1
+        ) {
           break;
         }
         secChildren[s].setAttribute("data-rp-native-model", "1");

@@ -86,6 +86,7 @@ class BridgeAPI:
         updater: Optional[PluginUpdater] = None,
         pod_executor: Optional[PodTerminalExecutor] = None,
         cloud_agent_manager: Optional[CloudAgentManager] = None,
+        pod_proxy: Optional[Any] = None,
     ) -> None:
         self.client = runpod_client or RunPodClient()
         self.config_path = config_path
@@ -96,6 +97,7 @@ class BridgeAPI:
             pod_executor=self.pod_executor,
             config_path=config_path,
         )
+        self.pod_proxy = pod_proxy
         cfg = load_config(self.config_path)
         self.state = BridgeState(
             mode="deployer",
@@ -200,6 +202,9 @@ class BridgeAPI:
                 {"ok": True, "agent": st},
                 headers={"Cache-Control": "no-store"},
             )
+
+        if path == "/__rp_bridge/agent/refresh" and method == "POST":
+            return await self._handle_agent_refresh(request)
 
         if path == "/__rp_bridge/llm/providers" and method == "GET":
             if self.cloud_agent_manager is None:
@@ -539,6 +544,9 @@ class BridgeAPI:
             "activePodsHourly": active_pods_hourly,
         }
         await self.activate_pod_connection(active_pod)
+        if self.cloud_agent_manager is not None and hasattr(self.cloud_agent_manager, "wait_for_agent_key"):
+            with contextlib.suppress(Exception):
+                await self.cloud_agent_manager.wait_for_agent_key(timeout_s=2.5)
         return web.json_response({"ok": True, "mode": "remote", "activePod": active_pod})
 
     def get_pod_capabilities(self, pod_id: str) -> dict[str, Any]:
@@ -1164,6 +1172,27 @@ class BridgeAPI:
         save_config({"auto_download_outputs": enabled}, self.config_path)
         return web.json_response(
             {"ok": True, "autoDownloadOutputs": enabled},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _handle_agent_refresh(self, _request: web.Request) -> web.Response:
+        if self.pod_proxy is not None and hasattr(self.pod_proxy, "clear_extension_cache"):
+            with contextlib.suppress(Exception):
+                self.pod_proxy.clear_extension_cache()
+        refreshed = False
+        if self.cloud_agent_manager is not None:
+            if hasattr(self.cloud_agent_manager, "trigger_refresh"):
+                refreshed = bool(self.cloud_agent_manager.trigger_refresh())
+            if hasattr(self.cloud_agent_manager, "schedule_chat_sync"):
+                with contextlib.suppress(Exception):
+                    self.cloud_agent_manager.schedule_chat_sync(delay_s=0.1)
+        st = (
+            self.cloud_agent_manager.get_status()
+            if self.cloud_agent_manager is not None
+            else {"state": "idle"}
+        )
+        return web.json_response(
+            {"ok": True, "refreshed": refreshed, "agent": st},
             headers={"Cache-Control": "no-store"},
         )
 

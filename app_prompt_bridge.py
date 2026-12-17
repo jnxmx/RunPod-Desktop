@@ -53,13 +53,25 @@ INPUT_KEY_TO_DIRS: dict[str, tuple[str, ...]] = {
     "upscale_model_name": ("upscale_models",),
     "style_model_name": ("style_models",),
     "audio_encoder": ("audio_encoders",),
-    "model_name": ("diffusion_models", "upscale_models", "checkpoints", "loras", "model_patches"),
+    "bg_removal_name": ("background_removal",),
+    "model_name": (
+        "latent_upscale_models",
+        "diffusion_models",
+        "upscale_models",
+        "checkpoints",
+        "loras",
+        "model_patches",
+    ),
 }
 
 
 def _infer_dirs_for_input(node_class: str, input_key: str) -> tuple[str, ...]:
     low_key = (input_key or "").lower()
     low_node = (node_class or "").lower()
+    if "backgroundremoval" in low_node or "background_removal" in low_node or "bg_removal" in low_key:
+        return ("background_removal",)
+    if "latentupscale" in low_node or "latent_upscale" in low_node:
+        return ("latent_upscale_models",)
     if "clipvision" in low_node or "clip_vision" in low_node:
         if "clip" in low_key or "model" in low_key:
             return ("clip_vision",)
@@ -103,17 +115,27 @@ def augment_single_node_object_info(
         if not isinstance(group, dict):
             continue
         for input_key, spec in group.items():
-            if not (isinstance(spec, list) and len(spec) >= 1 and isinstance(spec[0], list)):
+            existing: Optional[list[Any]] = None
+            if isinstance(spec, list) and len(spec) >= 1 and isinstance(spec[0], list):
+                existing = spec[0]
+            elif (
+                isinstance(spec, list)
+                and len(spec) >= 2
+                and spec[0] == "COMBO"
+                and isinstance(spec[1], dict)
+                and isinstance(spec[1].get("options"), list)
+            ):
+                existing = spec[1]["options"]
+            if existing is None:
                 continue
             # Only augment combo lists that look like model selectors
             if not (
                 input_key.lower() in INPUT_KEY_TO_DIRS
                 or any(input_key.lower().endswith(s) for s in ("_name", "_model"))
-                or any(isinstance(v, str) and v.lower().endswith(MODEL_EXTENSIONS) for v in spec[0][:10])
+                or any(isinstance(v, str) and v.lower().endswith(MODEL_EXTENSIONS) for v in existing[:10])
             ):
                 continue
             allowed_dirs = set(_infer_dirs_for_input(node_class, input_key))
-            existing = spec[0]
             seen = set(str(x) for x in existing)
             for name, meta in catalog_index.items():
                 if not isinstance(meta, dict):
@@ -204,6 +226,10 @@ class AppPromptBridge:
         for pid in expired:
             self._active_pod_prompt_ids.pop(pid, None)
         return bool(self._active_pod_prompt_ids)
+
+    def has_downloading_jobs(self) -> bool:
+        """Return True if any virtual job is downloading models or submitting to the pod."""
+        return any(j.get("status") in ("downloading", "submitting") for j in self._jobs.values())
 
     def _headers(self, origin: str, token: str = "") -> dict[str, str]:
         headers = {
@@ -343,7 +369,13 @@ class AppPromptBridge:
 
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60.0, connect=10.0)) as session:
             try:
-                downloading = sum(1 for j in self._jobs.values() if j.get("status") == "downloading")
+                # Let Comfy Desktop register prompt_id in ownRuns before WS events arrive.
+                await asyncio.sleep(min(0.15, max(0.01, self._poll_interval_s)))
+                if virtual_id in self._cancelled:
+                    raise asyncio.CancelledError()
+                downloading = sum(
+                    1 for j in self._jobs.values() if j.get("status") in ("downloading", "submitting")
+                )
                 await self._emit_ws(
                     ws_broadcaster,
                     client_id,
@@ -458,6 +490,7 @@ class AppPromptBridge:
                 if virtual_id in self._cancelled:
                     raise asyncio.CancelledError()
 
+                job["status"] = "submitting"
                 # Submit real prompt to pod now that all models exist on pod
                 async with session.post(
                     f"{origin}/prompt",
@@ -516,7 +549,9 @@ class AppPromptBridge:
 
     def rewrite_ws_message(self, msg_text: str) -> str:
         """Translate real_id -> virtual_id and preserve queue_remaining during pod downloads."""
-        downloading = sum(1 for j in self._jobs.values() if j.get("status") == "downloading")
+        downloading = sum(
+            1 for j in self._jobs.values() if j.get("status") in ("downloading", "submitting")
+        )
         has_prompt_refs = bool(self._real_to_virtual or self._active_pod_prompt_ids)
         wants_status = downloading > 0 and '"status"' in msg_text
         wants_prompt = has_prompt_refs and '"prompt_id"' in msg_text
@@ -591,8 +626,14 @@ class AppPromptBridge:
             out["queue_running"] = running
         existing_ids = {row[1] for row in running if isinstance(row, list) and len(row) >= 2}
         for vid, job in list(self._jobs.items()):
-            if job.get("status") == "downloading" and vid not in existing_ids:
-                running.append([0, vid, job["prompt_payload"].get("prompt", {}), {}, []])
+            if job.get("status") in ("downloading", "submitting") and vid not in existing_ids:
+                running.append([
+                    0,
+                    vid,
+                    job["prompt_payload"].get("prompt", {}),
+                    job["prompt_payload"].get("extra_data") or {},
+                    [],
+                ])
         return out
 
     def resolve_history_prompt_id(self, prompt_id: str) -> str:

@@ -233,3 +233,82 @@ class ModelStubsTests(unittest.TestCase):
                 "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-preview2.safetensors",
             ),
         )
+
+    def test_parse_app_page_models_identifiers_object_props_and_file_of(self) -> None:
+        js_snippet = """
+        const LORA = 'qwen-image-2.1-outpaint-v2.safetensors'
+        const H3 = { lora: 'minimax-h3-image-outpaint.safetensors' }
+        const READER = {
+          name: 'qwen3.5_9b_w4a8_gptq.safetensors',
+          url: 'https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors'
+        }
+        const HF = {
+          swap: 'https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI/resolve/main',
+          ltx25: 'https://huggingface.co/Lightricks/LTX-2.5/resolve/main',
+          ltx23Comfy:
+            'https://huggingface.co/Comfy-Org/ltx-2.3/resolve/main/split_files'
+        }
+        const KINDS = {
+          lora: ['loras', 'LoraLoaderModelOnly', 'lora_name'],
+          upscaler: ['latent_upscale_models', 'LatentUpscaleModelLoader', 'model_name']
+        }
+        const EXTEND = [
+          { folder: 'loras', node: 'LoraLoaderModelOnly', field: 'lora_name', name: LORA, url: 'https://huggingface.co/ausboss/Qwen-Image-2.1-Outpaint-LoRA/resolve/main/qwen-image-2.1-outpaint-v2.safetensors' },
+          { folder: 'loras', node: 'LoraLoaderModelOnly', field: 'lora_name', name: H3.lora, url: `https://huggingface.co/ausboss/MiniMax-H3-Image-Outpaint-LoRA/resolve/main/${H3.lora}` },
+          { folder: 'text_encoders', node: 'CLIPLoader', field: 'clip_name', name: READER.name, url: READER.url },
+          { folder: 'loras', node: 'LoraLoaderModelOnly', field: 'lora_name', name: 'minimax_h3_character_swap_v1.1_ref2va_fro.safetensors', url: `${HF.swap}/loras/minimax_h3_character_swap_v1.1_ref2va_fro.safetensors` }
+        ]
+        const VID = {
+          up: fileOf('upscaler', `${HF.ltx25}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors`, 'upscaler', 123),
+          distilled: fileOf(
+            'lora',
+            `${HF.ltx23Comfy}/loras/ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors`,
+            'distilled',
+            456
+          )
+        }
+        """
+        parsed = model_stubs.parse_app_page_models(js_snippet)
+        by_name = {name: (directory, url) for directory, name, url in parsed}
+        self.assertEqual(
+            by_name["qwen-image-2.1-outpaint-v2.safetensors"],
+            (
+                "loras",
+                "https://huggingface.co/ausboss/Qwen-Image-2.1-Outpaint-LoRA/resolve/main/qwen-image-2.1-outpaint-v2.safetensors",
+            ),
+        )
+        self.assertEqual(
+            by_name["minimax-h3-image-outpaint.safetensors"],
+            (
+                "loras",
+                "https://huggingface.co/ausboss/MiniMax-H3-Image-Outpaint-LoRA/resolve/main/minimax-h3-image-outpaint.safetensors",
+            ),
+        )
+        self.assertEqual(
+            by_name["qwen3.5_9b_w4a8_gptq.safetensors"],
+            (
+                "text_encoders",
+                "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+            ),
+        )
+        self.assertEqual(
+            by_name["minimax_h3_character_swap_v1.1_ref2va_fro.safetensors"],
+            (
+                "loras",
+                "https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI/resolve/main/loras/minimax_h3_character_swap_v1.1_ref2va_fro.safetensors",
+            ),
+        )
+        self.assertEqual(
+            by_name["ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"],
+            (
+                "latent_upscale_models",
+                "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+            ),
+        )
+        self.assertEqual(
+            by_name["ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors"],
+            (
+                "loras",
+                "https://huggingface.co/Comfy-Org/ltx-2.3/resolve/main/split_files/loras/ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors",
+            ),
+        )

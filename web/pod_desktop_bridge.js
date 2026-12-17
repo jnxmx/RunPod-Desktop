@@ -127,51 +127,94 @@
     return res.json().catch(() => ({ ok: false, items: [] }));
   }
 
-  const bridgeTarget = realDesktop2 || {};
-  const desktop2Bridge = new Proxy(bridgeTarget, {
-    get(target, prop, receiver) {
-      if (prop === "downloadModel" || prop === "startModelDownload") {
-        return podDownloadModel;
+  const getRealDesktop2 = () => realDesktop2 || window.__comfyDesktop2 || null;
+  const OVERRIDDEN_PROPS = new Set([
+    "downloadModel",
+    "startModelDownload",
+    "cancelModelDownload",
+    "getDownloadState",
+    "listDownloads",
+    "onDownloadProgress",
+    "downloadTemplateInputAsset",
+  ]);
+
+  function resolveBridgeProp(prop) {
+    if (prop === "downloadModel" || prop === "startModelDownload") {
+      return podDownloadModel;
+    }
+    if (prop === "cancelModelDownload") {
+      return podCancelDownload;
+    }
+    if (prop === "getDownloadState" || prop === "listDownloads") {
+      return podGetDownloadState;
+    }
+    if (prop === "onDownloadProgress") {
+      return (cb) => {
+        if (typeof cb === "function") progressListeners.add(cb);
+        return () => progressListeners.delete(cb);
+      };
+    }
+    if (prop === "downloadTemplateInputAsset") {
+      const src = getRealDesktop2();
+      const realFn = src && src[prop];
+      if (typeof realFn !== "function") {
+        return async () => ({ ok: true });
       }
-      if (prop === "cancelModelDownload") {
-        return podCancelDownload;
+      return async (...args) => {
+        const res = await realFn.apply(src, args);
+        try {
+          const first = args[0];
+          const filename =
+            typeof first === "string"
+              ? first
+              : String(first?.filename || first?.name || first?.targetPath || "");
+          if (filename) {
+            await fetch(`${BRIDGE_BASE}/sync_inputs`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ filenames: [filename] }),
+            });
+          }
+        } catch {}
+        return res;
+      };
+    }
+    const src = getRealDesktop2();
+    if (!src) return undefined;
+    const value = src[prop];
+    return typeof value === "function" ? value.bind(src) : value;
+  }
+
+  // Wrap an empty mutable object so ECMAScript Proxy invariants never fire on
+  // Electron contextBridge objects whose properties are frozen non-configurable.
+  const desktop2Bridge = new Proxy({}, {
+    get(_target, prop) {
+      return resolveBridgeProp(prop);
+    },
+    has(_target, prop) {
+      if (OVERRIDDEN_PROPS.has(prop)) return true;
+      const src = getRealDesktop2();
+      return Boolean(src && prop in src);
+    },
+    ownKeys() {
+      const keys = new Set(OVERRIDDEN_PROPS);
+      const src = getRealDesktop2();
+      if (src) {
+        for (const k of Reflect.ownKeys(src)) keys.add(k);
       }
-      if (prop === "getDownloadState" || prop === "listDownloads") {
-        return podGetDownloadState;
+      return Array.from(keys);
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      if (!OVERRIDDEN_PROPS.has(prop)) {
+        const src = getRealDesktop2();
+        if (!src || !(prop in src)) return undefined;
       }
-      if (prop === "onDownloadProgress") {
-        return (cb) => {
-          if (typeof cb === "function") progressListeners.add(cb);
-          return () => progressListeners.delete(cb);
-        };
-      }
-      if (prop === "downloadTemplateInputAsset") {
-        const realFn = target && target[prop];
-        if (typeof realFn !== "function") {
-          return async () => ({ ok: true });
-        }
-        return async (...args) => {
-          const res = await realFn.apply(target, args);
-          try {
-            const first = args[0];
-            const filename =
-              typeof first === "string"
-                ? first
-                : String(first?.filename || first?.name || first?.targetPath || "");
-            if (filename) {
-              await fetch(`${BRIDGE_BASE}/sync_inputs`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ filenames: [filename] }),
-              });
-            }
-          } catch {}
-          return res;
-        };
-      }
-      if (!target) return undefined;
-      const value = Reflect.get(target, prop, receiver);
-      return typeof value === "function" ? value.bind(target) : value;
+      return {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: resolveBridgeProp(prop),
+      };
     },
   });
 
