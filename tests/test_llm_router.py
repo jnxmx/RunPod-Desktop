@@ -40,6 +40,7 @@ sse_mod = sys.modules["runpod_desktop_pkg.llm_providers.anthropic_sse"]
 agy_mod = sys.modules["runpod_desktop_pkg.llm_providers.agy_cli"]
 codex_mod = sys.modules["runpod_desktop_pkg.llm_providers.codex_oauth"]
 local_oai_mod = sys.modules["runpod_desktop_pkg.llm_providers.local_openai"]
+opencode_mod = sys.modules["runpod_desktop_pkg.llm_providers.opencode_cli"]
 router_mod = sys.modules["runpod_desktop_pkg.llm_providers.router"]
 bridge_api_mod = sys.modules["runpod_desktop_pkg.bridge_api"]
 cloud_mgr_mod = sys.modules["runpod_desktop_pkg.cloud_agent_manager"]
@@ -721,6 +722,254 @@ class BridgeAndProxyRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r2_pod_b.headers.get("Clear-Site-Data"), '"cache"')
                 self.assertEqual(r2_pod_b.cookies["rp_pod"].value, f"podb87654321:{proxy_mod.POD_CACHE_COOKIE_VERSION}")
             await proxy.close()
+
+
+class OpenCodeBackendTests(unittest.IsolatedAsyncioTestCase):
+    def test_resolve_direct_openai_target_v2_v1_jsonc_and_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "opencode"
+            cfg_dir.mkdir()
+            (cfg_dir / ".secret_key").write_text("file-resolved-key\n", encoding="utf-8")
+            (cfg_dir / "opencode.jsonc").write_text(
+                """{
+                    // comment with url http://ignored.invalid
+                    "providers": {
+                        "custom_v2": {
+                            "package": "@opencode/ai/providers/openai-compatible",
+                            "settings": {
+                                "baseURL": "https://example.invalid/v1/",
+                                "apiKey": "{file:.secret_key}",
+                            },
+                            "models": {
+                                "alias-a": {"modelID": "upstream-a", "type": "chat"},
+                                "resp-only": {"modelID": "upstream-r", "type": "responses"},
+                            },
+                        },
+                        "anthropic_pkg": {
+                            "package": "@ai-sdk/anthropic",
+                            "settings": {"baseURL": "https://api.anthropic.com/v1", "apiKey": "x"},
+                        },
+                        "builtin": {"models": {"beam": {}}},
+                    },
+                    /* legacy v1 block */
+                    "provider": {
+                        "custom_v1": {
+                            "npm": "@ai-sdk/openai-compatible",
+                            "options": {
+                                "baseURL": "http://127.0.0.1:9001/v1",
+                                "apiKey": "{env:RP_TEST_OC_KEY}",
+                            },
+                        },
+                    },
+                }""",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CONFIG_HOME": tmp, "RP_TEST_OC_KEY": "env-resolved-key"},
+                clear=False,
+            ):
+                os.environ.pop("OPENCODE_CONFIG", None)
+                t_v2 = opencode_mod._resolve_direct_openai_target("custom_v2/alias-a")
+                self.assertEqual(
+                    t_v2,
+                    {
+                        "base_url": "https://example.invalid/v1",
+                        "model": "upstream-a",
+                        "api_key": "file-resolved-key",
+                        "headers": {},
+                    },
+                )
+                self.assertIsNone(opencode_mod._resolve_direct_openai_target("custom_v2/resp-only"))
+                self.assertIsNone(opencode_mod._resolve_direct_openai_target("anthropic_pkg/claude-sonnet"))
+                self.assertIsNone(opencode_mod._resolve_direct_openai_target("builtin/beam"))
+
+                t_v1 = opencode_mod._resolve_direct_openai_target("custom_v1/local-model")
+                self.assertEqual(
+                    t_v1,
+                    {
+                        "base_url": "http://127.0.0.1:9001/v1",
+                        "model": "local-model",
+                        "api_key": "env-resolved-key",
+                        "headers": {},
+                    },
+                )
+
+    def test_build_isolated_opencode_config_strips_mcp_and_absolutizes_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "opencode"
+            cfg_dir.mkdir()
+            raw_cfg = {
+                "lsp": True,
+                "mcp": {"servers": {"heavy": {"type": "local", "command": ["node", "x.js"]}}},
+                "plugins": ["/tmp/p1"],
+                "skills": ["/tmp/s1"],
+                "providers": {
+                    "p": {
+                        "settings": {"baseURL": "https://x.invalid/v1", "apiKey": "{file:.key}"},
+                    }
+                },
+            }
+            iso = opencode_mod._build_isolated_opencode_config(raw_cfg, cfg_dir)
+            self.assertFalse(iso["lsp"])
+            self.assertEqual(iso["mcp"], {"servers": {}})
+            self.assertEqual(iso["plugins"], [])
+            self.assertEqual(iso["skills"], [])
+            self.assertEqual(iso["permissions"], [{"action": "*", "resource": "*", "effect": "deny"}])
+            self.assertEqual(
+                iso["providers"]["p"]["settings"]["apiKey"],
+                f"{{file:{(cfg_dir / '.key').resolve()}}}",
+            )
+            # Original dict was not mutated
+            self.assertEqual(raw_cfg["providers"]["p"]["settings"]["apiKey"], "{file:.key}")
+
+    async def test_stream_opencode_turn_direct_http_fast_path(self):
+        captured: list[tuple[str, dict[str, object]]] = []
+
+        async def _fake_chat(request: web.Request) -> web.StreamResponse:
+            payload = await request.json()
+            captured.append((request.headers.get("Authorization", ""), payload))
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            events = [
+                {"choices": [{"delta": {"content": "Working on it."}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_1",
+                                        "function": {"name": "edit_graph", "arguments": '{"node": 5}'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            ]
+            for ev in events:
+                await resp.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", _fake_chat)
+
+        async with TestClient(TestServer(app)) as client:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_dir = Path(tmp) / "opencode"
+                cfg_dir.mkdir()
+                (cfg_dir / "opencode.json").write_text(
+                    json.dumps(
+                        {
+                            "providers": {
+                                "local_srv": {
+                                    "package": "@opencode/ai/providers/openai-compatible",
+                                    "settings": {
+                                        "baseURL": f"http://127.0.0.1:{client.port}/v1",
+                                        "apiKey": "secret-token-123",
+                                    },
+                                    "models": {"fast-chat": {"modelID": "real-fast-chat", "type": "chat"}},
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                body = {
+                    "system": "SYSTEM PROMPT VERBATIM",
+                    "messages": [{"role": "user", "content": "Adjust node 5"}],
+                    "tools": [
+                        {
+                            "name": "edit_graph",
+                            "description": "Edit graph",
+                            "input_schema": {"type": "object", "properties": {"node": {"type": "integer"}}},
+                        }
+                    ],
+                }
+                with (
+                    mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}, clear=False),
+                    mock.patch.object(opencode_mod, "resolve_opencode_bin", side_effect=AssertionError("CLI must not run")),
+                ):
+                    os.environ.pop("OPENCODE_CONFIG", None)
+                    chunks = [c async for c in opencode_mod.stream_opencode_turn(body, model="local_srv/fast-chat")]
+
+        joined = "".join(chunks)
+        self.assertEqual(len(captured), 1)
+        auth_hdr, req_json = captured[0]
+        self.assertEqual(auth_hdr, "Bearer secret-token-123")
+        self.assertEqual(req_json["model"], "real-fast-chat")
+        self.assertEqual(req_json["messages"][0], {"role": "system", "content": "SYSTEM PROMPT VERBATIM"})
+        self.assertEqual(req_json["tools"][0]["function"]["name"], "edit_graph")
+        self.assertIn("Working on it.", joined)
+        self.assertIn('"name": "edit_graph"', joined)
+
+    async def test_stream_opencode_turn_cli_fallback_is_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "opencode"
+            cfg_dir.mkdir()
+            (cfg_dir / "opencode.json").write_text(
+                json.dumps({"mcp": {"servers": {"extra": {"command": ["x"]}}}, "plugins": ["p"]}),
+                encoding="utf-8",
+            )
+            seen: dict[str, object] = {}
+
+            class _FakeStdout:
+                def __init__(self, lines: list[bytes]) -> None:
+                    self._lines = list(lines)
+
+                async def readline(self) -> bytes:
+                    return self._lines.pop(0) if self._lines else b""
+
+            class _FakeStderr:
+                async def read(self) -> bytes:
+                    return b""
+
+            class _FakeProc:
+                returncode = 0
+                stdout = _FakeStdout([json.dumps({"type": "text", "text": "CLI OK"}).encode("utf-8") + b"\n"])
+                stderr = _FakeStderr()
+
+                async def wait(self) -> int:
+                    return 0
+
+            async def _fake_exec(*args, **kwargs):
+                seen["args"] = list(args)
+                seen["cwd"] = kwargs.get("cwd")
+                env = kwargs.get("env") or {}
+                seen["xdg"] = env.get("XDG_CONFIG_HOME")
+                iso_file = Path(str(seen["xdg"])) / "opencode" / "opencode.json"
+                seen["iso_cfg"] = json.loads(iso_file.read_text(encoding="utf-8"))
+                return _FakeProc()
+
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}, clear=False),
+                mock.patch.object(opencode_mod, "resolve_opencode_bin", return_value="/usr/bin/opencode"),
+                mock.patch.object(
+                    opencode_mod,
+                    "list_opencode_models",
+                    return_value=[{"id": "opencode/beam-free", "label": "opencode/beam-free"}],
+                ),
+                mock.patch.object(opencode_mod.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+            ):
+                os.environ.pop("OPENCODE_CONFIG", None)
+                chunks = [
+                    c
+                    async for c in opencode_mod.stream_opencode_turn(
+                        {"system": "SYS", "messages": [{"role": "user", "content": "hi"}]},
+                        model="opencode/beam-free",
+                    )
+                ]
+
+        self.assertIn("CLI OK", "".join(chunks))
+        self.assertIn("--standalone", seen["args"])
+        self.assertTrue(str(seen["cwd"]).endswith("rp-opencode-workdir"))
+        self.assertEqual(seen["iso_cfg"]["mcp"], {"servers": {}})
+        self.assertEqual(seen["iso_cfg"]["plugins"], [])
+        self.assertEqual(seen["iso_cfg"]["permissions"], [{"action": "*", "resource": "*", "effect": "deny"}])
 
 
 if __name__ == "__main__":

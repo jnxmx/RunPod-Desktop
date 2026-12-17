@@ -708,7 +708,7 @@
             break;
           }
           for (var n = 0; n < nodes.length; n++) {
-            if (!isOwnUiNode(nodes[n])) {
+            if ((nodes[n] && nodes[n].id === BTN_ID) || !isOwnUiNode(nodes[n])) {
               relevant = true;
               break;
             }
