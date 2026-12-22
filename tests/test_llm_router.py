@@ -78,12 +78,13 @@ class LLMConfigAndSSETests(unittest.TestCase):
                 "OPENAI_API_KEY": "sk-openai-secret",
                 "RUNPOD_API_KEY": "rpa_secret",
                 "COMFY_API_KEY": "comfy_secret",
+                "AG_LS_PROXY": "http://127.0.0.1:53129",
                 "HOME": str(Path.home()),
             },
             clear=False,
         ):
             env = sse_mod.build_clean_subprocess_env()
-            for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "RUNPOD_API_KEY", "COMFY_API_KEY"):
+            for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "RUNPOD_API_KEY", "COMFY_API_KEY", "AG_LS_PROXY"):
                 self.assertNotIn(k, env)
 
     def test_stream_emitter_and_tool_call_parser(self):
