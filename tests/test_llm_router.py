@@ -39,6 +39,7 @@ config_mod = sys.modules["runpod_desktop_pkg.config"]
 sse_mod = sys.modules["runpod_desktop_pkg.llm_providers.anthropic_sse"]
 agy_mod = sys.modules["runpod_desktop_pkg.llm_providers.agy_cli"]
 codex_mod = sys.modules["runpod_desktop_pkg.llm_providers.codex_oauth"]
+claude_mod = sys.modules["runpod_desktop_pkg.llm_providers.claude_cli"]
 local_oai_mod = sys.modules["runpod_desktop_pkg.llm_providers.local_openai"]
 opencode_mod = sys.modules["runpod_desktop_pkg.llm_providers.opencode_cli"]
 router_mod = sys.modules["runpod_desktop_pkg.llm_providers.router"]
@@ -974,6 +975,274 @@ class OpenCodeBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen["iso_cfg"]["mcp"], {"servers": {}})
         self.assertEqual(seen["iso_cfg"]["plugins"], [])
         self.assertEqual(seen["iso_cfg"]["permissions"], [{"action": "*", "resource": "*", "effect": "deny"}])
+
+
+class ClaudeCliTests(unittest.IsolatedAsyncioTestCase):
+    def test_parse_claude_models_payload_normalizes_and_deduplicates(self):
+        raw = [
+            {"value": "default", "displayName": "Default", "resolvedModel": "claude-sonnet-4-6"},
+            {"value": "opus", "displayName": "Opus", "resolvedModel": "claude-opus-4-7"},
+            {"value": "opus[1m]", "displayName": "Opus (1M)", "resolvedModel": "claude-opus-4-7"},
+            {"value": "claude-sonnet-4-6", "displayName": "Claude Sonnet 4.6"},
+            {"value": "default", "displayName": "Default"},
+            {"value": "claude-haiku-4-5", "displayName": "Claude Haiku 4.5"},
+        ]
+        parsed = claude_mod._parse_claude_models_payload(raw)
+        self.assertEqual(
+            parsed,
+            [
+                {"id": "claude-sonnet-4-6", "label": "Default (claude-sonnet-4-6)"},
+                {"id": "opus", "label": "Opus (claude-opus-4-7)"},
+                {"id": "opus[1m]", "label": "Opus (1M)"},
+                {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5"},
+            ],
+        )
+
+    def test_list_claude_models_queries_control_response_and_falls_back(self):
+        class _FakeStdin:
+            def __init__(self):
+                self.written: list[str] = []
+                self.closed = False
+
+            def write(self, data: str):
+                self.written.append(data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        class _FakePopen:
+            def __init__(self, lines: list[str]):
+                self.stdin = _FakeStdin()
+                self.stdout = iter(lines)
+                self.stderr = None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        control_line = json.dumps(
+            {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "rp_init",
+                    "response": {
+                        "models": [
+                            {"value": "opus", "displayName": "Opus", "resolvedModel": "claude-opus-4-7"},
+                            {"value": "sonnet[1m]", "displayName": "Sonnet 1M"},
+                        ]
+                    },
+                },
+            }
+        )
+        with (
+            mock.patch.object(claude_mod, "_MODELS_CACHE", None),
+            mock.patch.object(claude_mod, "_MODELS_CACHE_AT", 0.0),
+            mock.patch.object(claude_mod.subprocess, "Popen", return_value=_FakePopen([control_line + "\n"])),
+        ):
+            models = claude_mod.list_claude_models("/usr/bin/claude", force=True)
+        self.assertEqual(
+            models,
+            [
+                {"id": "opus", "label": "Opus (claude-opus-4-7)"},
+                {"id": "sonnet[1m]", "label": "Sonnet 1M"},
+            ],
+        )
+
+        with (
+            mock.patch.object(claude_mod, "_MODELS_CACHE", None),
+            mock.patch.object(claude_mod, "_MODELS_CACHE_AT", 0.0),
+            mock.patch.object(claude_mod.subprocess, "Popen", side_effect=OSError("boom")),
+        ):
+            fallback = claude_mod.list_claude_models("/usr/bin/claude", force=True)
+        self.assertGreaterEqual(len(fallback), 8)
+        self.assertEqual(fallback, claude_mod.DEFAULT_CLAUDE_MODELS)
+
+    def test_probe_claude_readiness_checks_auth_status(self):
+        unauth_proc = mock.Mock(returncode=1, stdout="", stderr="not logged in")
+        with (
+            mock.patch.object(claude_mod, "_AUTH_CACHE", None),
+            mock.patch.object(claude_mod, "_AUTH_CACHE_AT", 0.0),
+            mock.patch.object(claude_mod, "resolve_claude_bin", return_value="/usr/bin/claude"),
+            mock.patch.object(claude_mod.subprocess, "run", return_value=unauth_proc),
+            mock.patch.object(claude_mod, "list_claude_models") as mock_list_models,
+        ):
+            res = claude_mod.probe_claude_readiness(force=True)
+        self.assertFalse(res["ready"])
+        self.assertIn("claude auth login", res["reason"])
+        mock_list_models.assert_not_called()
+
+        none_json_proc = mock.Mock(
+            returncode=0,
+            stdout=json.dumps({"loggedIn": False, "authMethod": "none"}),
+            stderr="",
+        )
+        with (
+            mock.patch.object(claude_mod, "_AUTH_CACHE", None),
+            mock.patch.object(claude_mod, "_AUTH_CACHE_AT", 0.0),
+            mock.patch.object(claude_mod, "resolve_claude_bin", return_value="/usr/bin/claude"),
+            mock.patch.object(claude_mod.subprocess, "run", return_value=none_json_proc),
+        ):
+            res2 = claude_mod.probe_claude_readiness(force=True)
+        self.assertFalse(res2["ready"])
+
+        ok_proc = mock.Mock(
+            returncode=0,
+            stdout=json.dumps({"loggedIn": True, "authMethod": "claude.ai"}),
+            stderr="",
+        )
+        discovered = [{"id": "opus", "label": "Opus (claude-opus-4-7)"}]
+        with (
+            mock.patch.object(claude_mod, "_AUTH_CACHE", None),
+            mock.patch.object(claude_mod, "_AUTH_CACHE_AT", 0.0),
+            mock.patch.object(claude_mod, "resolve_claude_bin", return_value="/usr/bin/claude"),
+            mock.patch.object(claude_mod.subprocess, "run", return_value=ok_proc),
+            mock.patch.object(claude_mod, "list_claude_models", return_value=discovered) as mock_list_ok,
+        ):
+            res3 = claude_mod.probe_claude_readiness(force=True)
+        self.assertTrue(res3["ready"])
+        self.assertEqual(res3["models"], discovered)
+        mock_list_ok.assert_called_once()
+
+    async def test_stream_claude_turn_sends_multimodal_stream_json_images(self):
+        captured: dict[str, object] = {}
+
+        async def _fake_run(args, cwd, env, stdin_payload=None):
+            captured["args"] = list(args)
+            captured["stdin"] = stdin_payload
+            return 0, ["I see two images."], ""
+
+        body = {
+            "system": "Comfy agent",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Compare this image with the tool output"},
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/jpeg", "data": "VVNFUl9JTUc="},
+                        },
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "tu_1", "name": "view_asset", "input": {"file": "a.png"}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_1",
+                            "content": [
+                                {"type": "text", "text": "1920x1080"},
+                                {
+                                    "type": "image",
+                                    "source": {"type": "base64", "media_type": "image/png", "data": "VE9PTF9JTUc="},
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+
+        with (
+            mock.patch.object(claude_mod, "resolve_claude_bin", return_value="/usr/bin/claude"),
+            mock.patch.object(claude_mod, "_run_claude_once", side_effect=_fake_run),
+        ):
+            out = [c async for c in claude_mod.stream_claude_turn(body, model="opus", reasoning="high")]
+
+        self.assertIn("I see two images.", "".join(out))
+        args = captured["args"]
+        assert isinstance(args, list)
+        self.assertIn("--input-format", args)
+        idx = args.index("--input-format")
+        self.assertEqual(args[idx + 1], "stream-json")
+        p_idx = args.index("-p")
+        self.assertTrue(args[p_idx + 1].startswith("--"))
+
+        stdin_bytes = captured["stdin"]
+        assert isinstance(stdin_bytes, bytes)
+        line = json.loads(stdin_bytes.decode("utf-8").strip())
+        self.assertEqual(line["type"], "user")
+        content = line["message"]["content"]
+        self.assertEqual(content[0]["type"], "text")
+        self.assertIn("attached directly as image blocks", content[0]["text"])
+        self.assertEqual(
+            content[1],
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "VVNFUl9JTUc="}},
+        )
+        self.assertEqual(
+            content[2],
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "VE9PTF9JTUc="}},
+        )
+
+    async def test_stream_claude_turn_raises_on_is_error_result_before_message_start(self):
+        class _FakeStream:
+            def __init__(self, lines: list[bytes]):
+                self._lines = list(lines)
+
+            async def readline(self) -> bytes:
+                return self._lines.pop(0) if self._lines else b""
+
+            async def read(self) -> bytes:
+                return b""
+
+        class _FakeStdin:
+            def write(self, _data: bytes):
+                pass
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+        class _FakeProc:
+            def __init__(self, lines: list[bytes]):
+                self.stdin = _FakeStdin()
+                self.stdout = _FakeStream(lines)
+                self.stderr = _FakeStream([])
+                self.returncode = 0
+
+            async def wait(self) -> int:
+                return 0
+
+        err_line = (
+            json.dumps(
+                {
+                    "type": "result",
+                    "is_error": True,
+                    "result": "Failed to authenticate: OAuth session expired and could not be refreshed",
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        emitted: list[str] = []
+        with (
+            mock.patch.object(claude_mod, "resolve_claude_bin", return_value="/usr/bin/claude"),
+            mock.patch.object(claude_mod.asyncio, "create_subprocess_exec", return_value=_FakeProc([err_line])),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                async for chunk in claude_mod.stream_claude_turn(
+                    {"messages": [{"role": "user", "content": "hi"}]},
+                    model="opus",
+                ):
+                    emitted.append(chunk)
+
+        self.assertEqual(emitted, [])
+        self.assertIn("Failed to authenticate: OAuth session expired", str(ctx.exception))
 
 
 if __name__ == "__main__":
