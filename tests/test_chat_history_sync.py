@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -38,7 +39,10 @@ def _load_pod_tunnel():
         return sys.modules[mod_name]
     spec = importlib.util.spec_from_file_location(
         mod_name,
-        Path("/Users/jnx/Documents/GitHub/130/custom_nodes/ComfyUI-Web-Terminal/pod_agent_tunnel.py"),
+        Path(
+            os.environ.get("RP_POD_TUNNEL_FILE")
+            or "/Users/jnx/Documents/GitHub/ComfyUI-Web-Terminal/pod_agent_tunnel.py"
+        ),
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

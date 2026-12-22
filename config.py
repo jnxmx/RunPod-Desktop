@@ -23,7 +23,7 @@ DEFAULT_AGENT_LLM: dict[str, str] = {
     "reasoning": "",
 }
 VALID_AGENT_PROVIDERS = ("comfy_cloud", "codex", "antigravity", "claude", "opencode", "local_openai")
-VALID_AGENT_REASONING = ("", "low", "medium", "high", "xhigh")
+VALID_AGENT_REASONING = ("", "none", "low", "medium", "high", "xhigh")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "api_key": "",

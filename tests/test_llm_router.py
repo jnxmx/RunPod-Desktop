@@ -310,7 +310,9 @@ class AgyCliTests(unittest.IsolatedAsyncioTestCase):
             "tools": [],
             "messages": [{"role": "user", "content": "усиль описание в промпте того что зрачки белые"}],
         }
-        with mock.patch.object(agy_mod, "resolve_agy_bin", return_value="/usr/local/bin/agy"), mock.patch.object(
+        with mock.patch.dict(os.environ, {"COMFY_AGY_DISABLE_ACP": "1"}, clear=False), mock.patch.object(
+            agy_mod, "resolve_agy_bin", return_value="/usr/local/bin/agy"
+        ), mock.patch.object(
             agy_mod,
             "list_agy_models",
             return_value=[{"id": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen (Low)"}],
@@ -319,12 +321,13 @@ class AgyCliTests(unittest.IsolatedAsyncioTestCase):
 
         args = captured["args"]
         self.assertIsInstance(args, list)
-        self.assertIn("--effort", args)
-        effort_idx = args.index("--effort")
-        self.assertEqual(args[effort_idx + 1], "low")
+        self.assertNotIn("--effort", args)
+        self.assertIn("--model", args)
+        self.assertEqual(args[args.index("--model") + 1], "gemini-4-hydrogen-low")
         prompt_idx = args.index("-p")
         prompt_arg = args[prompt_idx + 1]
-        self.assertLessEqual(len(prompt_arg), 110_000)
+        expected_budget = 110_000 if os.name == "nt" else 400_000
+        self.assertLessEqual(len(prompt_arg), expected_budget)
         self.assertIn("усиль описание в промпте того что зрачки белые", prompt_arg)
         self.assertTrue(any("Done updating prompt." in c for c in chunks))
 

@@ -23,7 +23,11 @@ from .anthropic_sse import (
     parse_cli_tool_calls,
     stage_turn_images,
 )
-from .local_openai import _anthropic_to_chat_completions, translate_openai_sse_lines
+from .local_openai import (
+    _anthropic_to_chat_completions,
+    is_reasoning_param_error,
+    translate_openai_sse_lines,
+)
 
 _FILE_REF_RE = re.compile(r"^\{file:(.+)\}$")
 _ENV_REF_RE = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
@@ -31,12 +35,14 @@ _INCOMPATIBLE_PKG_TOKENS = ("anthropic", "google", "gemini", "bedrock", "vertex"
 
 
 def resolve_opencode_bin() -> Optional[str]:
-    found = shutil.which("opencode")
+    clean_path = build_clean_subprocess_env().get("PATH")
+    found = shutil.which("opencode", path=clean_path)
     if found:
         return found
-    candidate = Path.home() / ".opencode" / "bin" / "opencode"
-    if candidate.is_file():
-        return str(candidate)
+    for name in ("opencode", "opencode.exe", "opencode.cmd"):
+        candidate = Path.home() / ".opencode" / "bin" / name
+        if candidate.is_file():
+            return str(candidate)
     return None
 
 
@@ -288,61 +294,166 @@ async def _stream_direct_openai_turn(
 
     url = f"{target['base_url']}/chat/completions"
     timeout = aiohttp.ClientTimeout(total=None, connect=15, sock_read=300)
+    req_payload = payload
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, json=payload, headers=req_headers) as resp:
-            if resp.status >= 400:
-                err_txt = await resp.text()
-                raise RuntimeError(f"OpenCode direct API error ({resp.status}): {err_txt[:300]}")
+        for attempt in range(2):
+            async with session.post(url, json=req_payload, headers=req_headers) as resp:
+                if resp.status >= 400:
+                    err_txt = await resp.text()
+                    if (
+                        attempt == 0
+                        and resp.status in (400, 422)
+                        and "reasoning_effort" in req_payload
+                        and is_reasoning_param_error(err_txt)
+                    ):
+                        req_payload = {k: v for k, v in req_payload.items() if k != "reasoning_effort"}
+                        continue
+                    raise RuntimeError(f"OpenCode direct API error ({resp.status}): {err_txt[:300]}")
 
-            async def _line_iter() -> AsyncIterator[bytes]:
-                buf = b""
-                async for chunk in resp.content.iter_any():
-                    buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        yield line + b"\n"
-                if buf:
-                    yield buf
+                async def _line_iter() -> AsyncIterator[bytes]:
+                    buf = b""
+                    async for chunk in resp.content.iter_any():
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            yield line + b"\n"
+                    if buf:
+                        yield buf
 
-            async for sse_chunk in translate_openai_sse_lines(_line_iter(), model=selected_model):
-                yield sse_chunk
+                async for sse_chunk in translate_openai_sse_lines(_line_iter(), model=selected_model):
+                    yield sse_chunk
+                return
+
+
+def _list_config_openai_models() -> list[dict[str, str]]:
+    """Discover provider/model IDs configured directly as openai-compatible in opencode.json."""
+    cfg, cfg_dir = _load_opencode_config()
+    if not isinstance(cfg, dict):
+        return []
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for section in ("providers", "provider"):
+        pmap = cfg.get(section)
+        if not isinstance(pmap, dict):
+            continue
+        for prov_id, prov_cfg in pmap.items():
+            if not isinstance(prov_cfg, dict):
+                continue
+            raw_models = prov_cfg.get("models")
+            if not isinstance(raw_models, dict):
+                continue
+            for model_key, model_cfg in raw_models.items():
+                if isinstance(model_cfg, dict) and model_cfg.get("disabled"):
+                    continue
+                full_id = f"{prov_id}/{model_key}"
+                if full_id in seen:
+                    continue
+                if _resolve_direct_openai_target(full_id, config_override=(cfg, cfg_dir)) is None:
+                    continue
+                seen.add(full_id)
+                label = full_id
+                if isinstance(model_cfg, dict) and model_cfg.get("name"):
+                    label = f"{prov_id} · {model_cfg['name']}"
+                models.append({"id": full_id, "label": str(label)})
+    return models
 
 
 def list_opencode_models(opencode_bin: Optional[str] = None) -> list[dict[str, str]]:
     exe = opencode_bin or resolve_opencode_bin()
-    if not exe:
-        return []
-    try:
-        proc = subprocess.run(
-            [exe, "models"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env=build_clean_subprocess_env(),
-        )
-        if proc.returncode == 0 and proc.stdout:
-            models: list[dict[str, str]] = []
-            for line in proc.stdout.splitlines():
-                mid = line.strip()
-                if not mid or mid.startswith("#") or " " in mid:
-                    continue
-                models.append({"id": mid, "label": mid})
-            return models
-    except Exception:
-        pass
-    return []
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if exe:
+        try:
+            proc = subprocess.run(
+                [exe, "models"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=build_clean_subprocess_env(),
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    mid = line.strip()
+                    if not mid or mid.startswith("#") or " " in mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    models.append({"id": mid, "label": mid})
+        except Exception:
+            pass
+    for item in _list_config_openai_models():
+        if item["id"] not in seen:
+            seen.add(item["id"])
+            models.append(item)
+    return models
 
 
 def probe_opencode_readiness() -> dict[str, Any]:
     exe = resolve_opencode_bin()
-    models = list_opencode_models(exe) if exe else []
+    models = list_opencode_models(exe)
+    ready = bool(models) and (exe is not None or bool(_list_config_openai_models()))
+    if exe and models:
+        reason = "Ready (opencode)"
+    elif models:
+        reason = "Ready (opencode.json direct)"
+    elif not exe:
+        reason = "`opencode` CLI not found"
+    else:
+        reason = "No models configured"
     return {
         "id": "opencode",
         "label": "OpenCode",
-        "ready": exe is not None and bool(models),
-        "reason": "Ready (opencode)" if (exe and models) else ("`opencode` CLI not found" if not exe else "No models configured"),
+        "ready": ready,
+        "reason": reason,
         "models": models,
     }
+
+
+async def _run_opencode_cli_once(
+    args: list[str],
+    cwd: Path,
+    env: dict[str, str],
+) -> tuple[int, list[str], str]:
+    """Run `opencode run` once and return (returncode, text_parts, stderr_text)."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=str(cwd),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    text_parts: list[str] = []
+    assert proc.stdout is not None
+    try:
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                text_parts.append(line)
+                continue
+            etype = ev.get("type")
+            if etype == "text":
+                part = ev.get("part")
+                if isinstance(part, dict) and part.get("text"):
+                    text_parts.append(str(part["text"]))
+                elif isinstance(ev.get("text"), str):
+                    text_parts.append(ev["text"])
+            elif etype == "error":
+                err_obj = ev.get("error") or {}
+                raise RuntimeError(str(err_obj.get("message") or err_obj or "OpenCode error"))
+        stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+        await proc.wait()
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
+    return int(proc.returncode or 0), text_parts, stderr_bytes.decode("utf-8", errors="replace").strip()
 
 
 def _apply_reasoning_variant(model_id: str, reasoning: str, available_ids: list[str]) -> str:
@@ -366,13 +477,25 @@ async def stream_opencode_turn(
     direct_target: Optional[dict[str, Any]] = None
     selected_model = model.strip() if isinstance(model, str) else ""
 
-    if selected_model and not reasoning:
-        direct_target = _resolve_direct_openai_target(selected_model)
+    if selected_model:
+        cfg_pair = _load_opencode_config()
+        if reasoning:
+            base = selected_model
+            for suffix in ("-low", "-medium", "-high", "-xhigh"):
+                if base.endswith(suffix):
+                    base = base[: -len(suffix)]
+                    break
+            variant_candidate = f"{base}-{reasoning}"
+            if variant_candidate != selected_model:
+                variant_target = _resolve_direct_openai_target(variant_candidate, config_override=cfg_pair)
+                if variant_target is not None:
+                    selected_model = variant_candidate
+                    direct_target = variant_target
+        if direct_target is None:
+            direct_target = _resolve_direct_openai_target(selected_model, config_override=cfg_pair)
 
     if direct_target is None:
         exe = resolve_opencode_bin()
-        if not exe:
-            raise RuntimeError("`opencode` CLI not found.")
         models = list_opencode_models(exe)
         avail_ids = [m["id"] for m in models]
         selected_model = _apply_reasoning_variant(
@@ -380,9 +503,13 @@ async def stream_opencode_turn(
             reasoning,
             avail_ids,
         )
-        if not selected_model:
-            raise RuntimeError("No OpenCode model selected or available.")
-        direct_target = _resolve_direct_openai_target(selected_model)
+        if selected_model:
+            direct_target = _resolve_direct_openai_target(selected_model)
+        if direct_target is None:
+            if not exe:
+                raise RuntimeError("`opencode` CLI not found.")
+            if not selected_model:
+                raise RuntimeError("No OpenCode model selected or available.")
     else:
         exe = None
 
@@ -422,67 +549,44 @@ async def stream_opencode_turn(
             can_read_staged_files=False,
             max_chars=120_000,
         )
-        args = [
-            exe,
-            "run",
-            "--standalone",
-            "--format",
-            "json",
-            "--archived",
-            "-m",
-            selected_model,
-        ]
-        for img_path in staged.values():
-            args.extend(["-f", str(img_path)])
-        args.append(prompt)
+        model_arg = selected_model
+        used_variant = False
+        if (
+            reasoning in ("none", "low", "medium", "high", "xhigh")
+            and "#" not in selected_model
+            and not any(selected_model.endswith(s) for s in ("-low", "-medium", "-high", "-xhigh"))
+        ):
+            model_arg = f"{selected_model}#{reasoning}"
+            used_variant = True
+
+        def _build_args(m_arg: str) -> list[str]:
+            cmd = [
+                exe,
+                "run",
+                "--standalone",
+                "--format",
+                "json",
+                "--archived",
+                "-m",
+                m_arg,
+            ]
+            for img_path in staged.values():
+                cmd.extend(["-f", str(img_path)])
+            cmd.append(prompt)
+            return cmd
 
         cli_env = build_clean_subprocess_env()
         cli_env["XDG_CONFIG_HOME"] = str(xdg_root)
 
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(stable_workdir),
-            env=cli_env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        text_parts: list[str] = []
-        assert proc.stdout is not None
-        try:
-            while True:
-                raw_line = await proc.stdout.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except Exception:
-                    text_parts.append(line)
-                    continue
-                etype = ev.get("type")
-                if etype == "text":
-                    part = ev.get("part")
-                    if isinstance(part, dict) and part.get("text"):
-                        text_parts.append(str(part["text"]))
-                    elif isinstance(ev.get("text"), str):
-                        text_parts.append(ev["text"])
-                elif etype == "error":
-                    err_obj = ev.get("error") or {}
-                    raise RuntimeError(str(err_obj.get("message") or err_obj or "OpenCode error"))
-            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
-            await proc.wait()
-        except asyncio.CancelledError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-            raise
+        rc, text_parts, err_text = await _run_opencode_cli_once(_build_args(model_arg), stable_workdir, cli_env)
+        if used_variant and rc != 0 and not text_parts:
+            rc, text_parts, err_text = await _run_opencode_cli_once(
+                _build_args(selected_model), stable_workdir, cli_env
+            )
 
     full_text = "".join(text_parts).strip()
-    if proc.returncode != 0 and not full_text:
-        err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"opencode exited with {proc.returncode}: {err_text[:300]}")
+    if rc != 0 and not full_text:
+        raise RuntimeError(f"opencode exited with {rc}: {err_text[:300]}")
 
     for block in parse_cli_tool_calls(full_text):
         if block["type"] == "tool_use":

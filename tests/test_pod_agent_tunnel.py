@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 import shutil
 import sqlite3
 import ssl
@@ -19,7 +20,11 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-POD_TUNNEL_FILE = Path("/Users/jnx/Documents/GitHub/130/custom_nodes/ComfyUI-Web-Terminal/pod_agent_tunnel.py")
+POD_TUNNEL_FILE = Path(
+    os.environ.get("RP_POD_TUNNEL_FILE")
+    or "/Users/jnx/Documents/GitHub/ComfyUI-Web-Terminal/pod_agent_tunnel.py"
+)
+POD_TUNNEL_130_FILE = Path("/Users/jnx/Documents/GitHub/130/custom_nodes/ComfyUI-Web-Terminal/pod_agent_tunnel.py")
 
 
 def _load_package():
@@ -73,6 +78,8 @@ class PodAgentTunnelTests(unittest.IsolatedAsyncioTestCase):
     def test_embedded_source_matches_130_repo_exactly(self):
         on_disk = POD_TUNNEL_FILE.read_text(encoding="utf-8")
         self.assertEqual(cloud_mgr_mod.POD_AGENT_TUNNEL_SOURCE, on_disk)
+        if POD_TUNNEL_130_FILE.is_file():
+            self.assertEqual(cloud_mgr_mod.POD_AGENT_TUNNEL_SOURCE, POD_TUNNEL_130_FILE.read_text(encoding="utf-8"))
 
     async def test_loopback_gate_normalizes_http_and_ws_headers(self):
         agent_key = "rp_test_agent_key_12345678901234"

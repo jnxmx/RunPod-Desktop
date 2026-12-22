@@ -20,6 +20,7 @@
   var TIER_ORDER = ["low", "medium", "high", "xhigh"];
   var TIER_LABELS = {
     "": "Auto",
+    none: "Off",
     low: "Low",
     medium: "Medium",
     high: "High",
@@ -33,7 +34,8 @@
     opencode: "OpenCode",
     local_openai: "Local"
   };
-  var ALL_EFFORT_PROVIDERS = { codex: true, claude: true, local_openai: true };
+  var UNIVERSAL_EFFORT_TIERS = ["", "none", "low", "medium", "high", "xhigh"];
+  var ALL_EFFORT_PROVIDERS = { codex: true, claude: true, opencode: true, local_openai: true };
 
   var providersState = {
     selected: { provider: "codex", model: "", reasoning: "" },
@@ -47,11 +49,12 @@
     var st = document.createElement("style");
     st.id = STYLE_ID;
     st.textContent =
-      "#" + BTN_ID + " { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--descrip-text, #a1a1aa); font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer; line-height: 1; white-space: nowrap; max-width: 175px; min-width: 0; flex-shrink: 1; transition: background 0.14s, color 0.14s; }" +
+      "#" + BTN_ID + " { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--descrip-text, #a1a1aa); font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer; line-height: 1; white-space: nowrap; max-width: 215px; min-width: 0; flex-shrink: 1; transition: background 0.14s, color 0.14s; }" +
       "#" + BTN_ID + ":hover, #" + BTN_ID + ".open { background: rgba(255,255,255,0.08); color: var(--fg-color, #f4f4f5); }" +
       ".rp-ctl-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; min-width: 0; }" +
       ".rp-ctl-sep-txt { opacity: 0.45; flex-shrink: 0; }" +
       ".rp-ctl-sub-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #a1a1aa; font-weight: 400; }" +
+      ".rp-ctl-tier { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.09); color: #d4d4d8; flex-shrink: 0; line-height: 1.3; }" +
       ".rp-ctl-chev { width: 14px; height: 14px; opacity: 0.7; flex-shrink: 0; transition: transform 0.14s; }" +
       "#" + BTN_ID + ".open .rp-ctl-chev { transform: rotate(180deg); opacity: 0.95; }" +
       "#" + POP_ID + " { position: fixed; width: 268px; max-width: calc(100vw - 16px); overflow-y: auto; padding: 8px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12); background: var(--comfy-menu-bg, #1c1d22); box-shadow: 0 12px 32px rgba(0,0,0,0.62); z-index: 999999; color: var(--fg-color, #e4e4e7); font-family: inherit; font-size: 12px; box-sizing: border-box; }" +
@@ -72,6 +75,8 @@
       ".rp-pop-tier.active { background: rgba(255,255,255,0.14); border-color: rgba(255,255,255,0.22); color: #ffffff; }" +
       ".rp-pop-action { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; padding: 5px 8px; border: none; border-radius: 7px; background: transparent; color: #a1a1aa; font-size: 11px; cursor: pointer; font-family: inherit; }" +
       ".rp-pop-action:hover { background: rgba(255,255,255,0.07); color: #f4f4f5; }" +
+      "#rp-switch-local-recovery { margin-top: 8px; padding: 5px 10px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.09); color: #f4f4f5; font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }" +
+      "#rp-switch-local-recovery:hover { background: rgba(255,255,255,0.16); }" +
       "html.rp-local-backend-active [data-rp-native-model=\"1\"] { display: none !important; }";
     document.head.appendChild(st);
   }
@@ -215,7 +220,7 @@
       return sorted;
     }
     if (ALL_EFFORT_PROVIDERS[prov.id]) {
-      return ["", "low", "medium", "high", "xhigh"];
+      return UNIVERSAL_EFFORT_TIERS.slice();
     }
     return [""];
   }
@@ -233,6 +238,9 @@
             data.selected || {}
           );
           providersState.providers = Array.isArray(data.providers) ? data.providers : [];
+          if (providersState.selected.provider && providersState.selected.provider !== "comfy_cloud") {
+            ensureGuestAuthScript();
+          }
           var curProv = findProvider(providersState.selected.provider);
           var readyProvs = providersState.providers.filter(isProviderReady);
           if (!isProviderReady(curProv) && readyProvs.length > 0) {
@@ -249,7 +257,52 @@
       .catch(function () {});
   }
 
+  function ensureGuestAuthScript() {
+    window.__rpGuestDisabled = false;
+    if (window.__rpGuestAuthInstalled) return;
+    var existing = document.querySelector('script[src="/__rp_bridge/guest_auth.js"]');
+    if (existing) return;
+    var sc = document.createElement("script");
+    sc.src = "/__rp_bridge/guest_auth.js";
+    (document.head || document.documentElement).appendChild(sc);
+  }
+
   function selectAll(providerId, modelId, reasoningId, keepMenuOpen) {
+    var prevProviderId = (providersState.selected && providersState.selected.provider) || "";
+    var hadGuestInstalled = !!window.__rpGuestAuthInstalled;
+    var hasRealCloudKey = false;
+    try {
+      var storedKey = window.localStorage.getItem("comfy_api_key");
+      hasRealCloudKey = Boolean(
+        storedKey &&
+        storedKey !== "null" &&
+        storedKey !== "undefined" &&
+        storedKey !== "rp_guest_offline_key"
+      );
+    } catch (_e) {}
+
+    if (providerId === "comfy_cloud") {
+      window.__rpGuestDisabled = true;
+      try {
+        if (window.localStorage.getItem("comfy_api_key") === "rp_guest_offline_key") {
+          window.localStorage.removeItem("comfy_api_key");
+        }
+      } catch (_e) {}
+    } else {
+      window.__rpGuestDisabled = false;
+      if (!hasRealCloudKey) {
+        try {
+          var curKey = window.localStorage.getItem("comfy_api_key");
+          if (!curKey || curKey === "null" || curKey === "undefined") {
+            window.localStorage.setItem("comfy_api_key", "rp_guest_offline_key");
+          }
+        } catch (_e) {}
+      }
+      ensureGuestAuthScript();
+    }
+    var needsReload = Boolean(
+      prevProviderId && ((prevProviderId === "comfy_cloud") !== (providerId === "comfy_cloud"))
+    );
     var payload = {
       provider: providerId,
       model: modelId || "",
@@ -268,6 +321,9 @@
           providersState.selected = data.selected;
           if (!keepMenuOpen) menuOpen = false;
           renderInlineButton();
+          if (needsReload) {
+            window.location.reload();
+          }
         }
       })
       .catch(function () {});
@@ -375,7 +431,14 @@
           active: p.id === selProvId,
           onSelect: function () {
             var keepOpen = p.id !== "comfy_cloud" && pGroups.length > 0;
-            selectAll(p.id, firstModel, "", keepOpen);
+            var firstGroup = pGroups.length ? pGroups[0] : null;
+            var targetTiers = availableReasoningFor(p, firstGroup);
+            var nextReasoning = targetTiers.indexOf(selReasoning) !== -1 ? selReasoning : "";
+            var targetModel = firstModel;
+            if (nextReasoning && firstGroup && firstGroup.rawByTier && firstGroup.rawByTier[nextReasoning]) {
+              targetModel = firstGroup.rawByTier[nextReasoning];
+            }
+            selectAll(p.id, targetModel, nextReasoning, keepOpen);
           }
         });
       });
@@ -407,12 +470,12 @@
             onSelect: function () {
               var targetRaw = g.defaultRawId;
               var nextReasoning = selReasoning;
-              if (g.tiers.length > 0) {
-                if (nextReasoning && g.rawByTier[nextReasoning]) {
-                  targetRaw = g.rawByTier[nextReasoning];
-                } else if (nextReasoning && g.tiers.indexOf(nextReasoning) === -1) {
-                  nextReasoning = "";
-                }
+              var targetTiers = availableReasoningFor(curProv, g);
+              if (g.tiers.length > 0 && nextReasoning && g.rawByTier[nextReasoning]) {
+                targetRaw = g.rawByTier[nextReasoning];
+              }
+              if (targetTiers.indexOf(nextReasoning) === -1) {
+                nextReasoning = "";
               }
               selectAll(selProvId, targetRaw, nextReasoning, false);
             }
@@ -631,6 +694,12 @@
     }
     btn.title = fullTitle;
     btn.appendChild(textWrap);
+    if (selProvId !== "comfy_cloud" && selReasoning && TIER_LABELS[selReasoning]) {
+      var tierBadge = document.createElement("span");
+      tierBadge.className = "rp-ctl-tier";
+      tierBadge.textContent = TIER_LABELS[selReasoning];
+      btn.appendChild(tierBadge);
+    }
     btn.appendChild(makeChevronSvg());
 
     if (menuOpen && btn.isConnected) {
@@ -664,8 +733,63 @@
   function isOwnUiNode(node) {
     if (!node || node.nodeType !== 1) return false;
     var el = node;
-    if (el.id === BTN_ID || el.id === POP_ID || el.id === STYLE_ID || el.id === LEGACY_BAR_ID) return true;
+    if (
+      el.id === BTN_ID ||
+      el.id === POP_ID ||
+      el.id === STYLE_ID ||
+      el.id === LEGACY_BAR_ID ||
+      el.id === "rp-switch-local-recovery"
+    ) {
+      return true;
+    }
     return !!(el.closest && (el.closest("#" + BTN_ID) || el.closest("#" + POP_ID)));
+  }
+
+  function attachConsentErrorRecovery() {
+    if (document.getElementById("rp-switch-local-recovery")) return;
+    var candidates = document.querySelectorAll('[role="alert"], [role="status"], [data-sonner-toast], .p-toast-message');
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      var txt = (el && el.textContent) || "";
+      if (txt.indexOf("Could not load your Agent preference") === -1) continue;
+      ensureStyles();
+      var btn = document.createElement("button");
+      btn.id = "rp-switch-local-recovery";
+      btn.type = "button";
+      btn.textContent = "Use desktop backend";
+      btn.addEventListener("click", function () {
+        btn.disabled = true;
+        btn.textContent = "Switching...";
+        fetch("/__rp_bridge/llm/providers?refresh=1", { cache: "no-store" })
+          .then(function (res) {
+            return res.ok ? res.json() : null;
+          })
+          .then(function (data) {
+            var list = (data && Array.isArray(data.providers)) ? data.providers : providersState.providers;
+            var localProv = null;
+            for (var p = 0; p < list.length; p++) {
+              if (list[p].id !== "comfy_cloud" && isProviderReady(list[p])) {
+                localProv = list[p];
+                break;
+              }
+            }
+            if (!localProv) {
+              btn.disabled = false;
+              btn.textContent = "No desktop backend ready";
+              return;
+            }
+            var groups = groupProviderModels(localProv);
+            var firstModel = groups.length ? groups[0].defaultRawId : "";
+            return selectAll(localProv.id, firstModel, "", false);
+          })
+          .catch(function () {
+            btn.disabled = false;
+            btn.textContent = "Use desktop backend";
+          });
+      });
+      el.appendChild(btn);
+      break;
+    }
   }
 
   function isButtonDetachedOrMissing() {
@@ -717,6 +841,7 @@
         }
         if (relevant) {
           syncNativeModelVisibility(null);
+          attachConsentErrorRecovery();
           if (isButtonDetachedOrMissing()) {
             scheduleMount();
           }
