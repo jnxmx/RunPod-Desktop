@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -17,6 +18,8 @@ from .model_stubs import (
     get_stubs_root,
     initialize_model_stubs,
     load_catalog_index,
+    needs_apps_catalog_refresh,
+    refresh_model_stubs_if_needed,
     resolve_comfyui_root,
 )
 from .proxy import PodProxy, _is_agent_route, FEATURES_PATHS
@@ -99,6 +102,35 @@ def create_bridge_middleware(
         proxy._app_prompt_bridge = AppPromptBridge()
     if getattr(proxy, "_catalog_index_provider", None) is None:
         proxy._catalog_index_provider = lambda: load_catalog_index(get_stubs_root(resolve_comfyui_root()))
+    if getattr(proxy, "_catalog_refresher", None) is None:
+        _refresh_task_holder: dict[str, Optional[asyncio.Task[bool]]] = {"task": None}
+
+        async def _ensure_catalog_fresh(force: bool = False) -> None:
+            root = resolve_comfyui_root()
+            if not force and not needs_apps_catalog_refresh(get_stubs_root(root)):
+                return
+            existing = _refresh_task_holder["task"]
+            if existing is not None and not existing.done():
+                await asyncio.shield(existing)
+                return
+
+            async def _run_refresh() -> bool:
+                try:
+                    return await asyncio.to_thread(
+                        refresh_model_stubs_if_needed,
+                        root,
+                        None,
+                        force=force,
+                    )
+                finally:
+                    if _refresh_task_holder["task"] is task:
+                        _refresh_task_holder["task"] = None
+
+            task = asyncio.create_task(_run_refresh())
+            _refresh_task_holder["task"] = task
+            await asyncio.shield(task)
+
+        proxy._catalog_refresher = _ensure_catalog_fresh
     if getattr(proxy, "_pod_capabilities_provider", None) is None:
         proxy._pod_capabilities_provider = api.get_pod_capabilities
 

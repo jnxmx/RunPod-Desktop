@@ -127,6 +127,55 @@ class AppPromptBridgeTests(unittest.IsolatedAsyncioTestCase):
             ltx_aug["LTXAVTextEncoderLoader"]["input"]["required"]["text_encoder"][1]["options"],
         )
 
+    def test_augment_single_node_object_info_conditioning_and_dynamic_node(self) -> None:
+        catalog = {
+            "marigold_v2_albedo_conditioning.safetensors": {
+                "directory": "embeddings",
+                "url": "https://huggingface.co/Comfy-Org/Comfy-Tatami/resolve/main/embeddings/marigold_v2_albedo_conditioning.safetensors",
+                "node": "ConditioningLoader",
+                "field": "conditioning_name",
+            },
+            "unrelated_ckpt.safetensors": {
+                "directory": "checkpoints",
+                "url": "https://huggingface.co/example/ckpt.safetensors",
+            },
+            "future_depth_v1.safetensors": {
+                "directory": "depth_models",
+                "url": "https://huggingface.co/example/future_depth_v1.safetensors",
+                "node": "FutureDepthLoader",
+                "field": "depth_weights",
+            },
+        }
+        cond_upstream = {
+            "ConditioningLoader": {
+                "input": {
+                    "required": {
+                        "conditioning_name": ["COMBO", {"options": []}],
+                    }
+                }
+            }
+        }
+        cond_aug = app_prompt_bridge.augment_single_node_object_info(
+            "ConditioningLoader", cond_upstream, catalog
+        )
+        cond_opts = cond_aug["ConditioningLoader"]["input"]["required"]["conditioning_name"][1]["options"]
+        self.assertEqual(cond_opts, ["marigold_v2_albedo_conditioning.safetensors"])
+
+        future_upstream = {
+            "FutureDepthLoader": {
+                "input": {
+                    "required": {
+                        "depth_weights": ["COMBO", {"options": []}],
+                    }
+                }
+            }
+        }
+        future_aug = app_prompt_bridge.augment_single_node_object_info(
+            "FutureDepthLoader", future_upstream, catalog
+        )
+        future_opts = future_aug["FutureDepthLoader"]["input"]["required"]["depth_weights"][1]["options"]
+        self.assertEqual(future_opts, ["future_depth_v1.safetensors"])
+
     async def test_virtual_prompt_download_and_id_translation(self) -> None:
         ws_events: list[tuple[str, dict]] = []
         poll_calls = 0

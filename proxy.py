@@ -309,6 +309,7 @@ class PodProxy:
         on_agent_turn_activity: Optional[Callable[[str], None]] = None,
         app_prompt_bridge: Optional[Any] = None,
         catalog_index_provider: Optional[Callable[[], dict[str, dict[str, str]]]] = None,
+        catalog_refresher: Optional[Callable[[bool], Awaitable[None]]] = None,
         pod_capabilities_provider: Optional[Callable[[str], dict[str, Any]]] = None,
         local_output_dir_provider: Optional[Callable[[], Path]] = None,
     ) -> None:
@@ -321,6 +322,7 @@ class PodProxy:
         self._on_agent_turn_activity = on_agent_turn_activity
         self._app_prompt_bridge = app_prompt_bridge
         self._catalog_index_provider = catalog_index_provider
+        self._catalog_refresher = catalog_refresher
         self._pod_capabilities_provider = pod_capabilities_provider
         self._local_output_dir_provider = local_output_dir_provider
         self._session: Optional[aiohttp.ClientSession] = None
@@ -827,6 +829,14 @@ class PodProxy:
             ):
                 caps = self._pod_capabilities_provider(pod_id) if self._pod_capabilities_provider else {}
                 cat_idx = self._catalog_index_provider() if self._catalog_index_provider else {}
+                if self._catalog_refresher is not None:
+                    from .app_prompt_bridge import extract_prompt_models
+
+                    prompt_models = extract_prompt_models(parsed_prompt.get("prompt"), cat_idx)
+                    if any(not m.get("url") for m in prompt_models):
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(self._catalog_refresher(True), timeout=10.0)
+                        cat_idx = self._catalog_index_provider() if self._catalog_index_provider else cat_idx
                 status_code, resp_json = await app_bridge.handle_app_prompt(
                     parsed_prompt,
                     target_origin,
@@ -1103,6 +1113,9 @@ class PodProxy:
                             if is_single_node_object_info:
                                 from .app_prompt_bridge import augment_single_node_object_info
 
+                                if self._catalog_refresher is not None:
+                                    with contextlib.suppress(Exception):
+                                        await asyncio.wait_for(self._catalog_refresher(False), timeout=10.0)
                                 cat_idx = self._catalog_index_provider() if self._catalog_index_provider else {}
                                 parsed_json = augment_single_node_object_info(
                                     single_node_class,

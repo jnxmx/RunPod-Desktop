@@ -54,6 +54,7 @@ INPUT_KEY_TO_DIRS: dict[str, tuple[str, ...]] = {
     "style_model_name": ("style_models",),
     "audio_encoder": ("audio_encoders",),
     "bg_removal_name": ("background_removal",),
+    "conditioning_name": ("embeddings",),
     "model_name": (
         "latent_upscale_models",
         "diffusion_models",
@@ -68,6 +69,8 @@ INPUT_KEY_TO_DIRS: dict[str, tuple[str, ...]] = {
 def _infer_dirs_for_input(node_class: str, input_key: str) -> tuple[str, ...]:
     low_key = (input_key or "").lower()
     low_node = (node_class or "").lower()
+    if "conditioning" in low_node or "conditioning_name" in low_key:
+        return ("embeddings",)
     if "backgroundremoval" in low_node or "background_removal" in low_node or "bg_removal" in low_key:
         return ("background_removal",)
     if "latentupscale" in low_node or "latent_upscale" in low_node:
@@ -128,15 +131,38 @@ def augment_single_node_object_info(
                 existing = spec[1]["options"]
             if existing is None:
                 continue
-            # Only augment combo lists that look like model selectors
-            if not (
+            direct_matches = [
+                name
+                for name, meta in catalog_index.items()
+                if isinstance(meta, dict)
+                and meta.get("node") == node_class
+                and (not meta.get("field") or meta.get("field") == input_key)
+            ]
+            # Only augment combo lists that have explicit catalog (node, field) tags or look like model selectors
+            if not direct_matches and not (
                 input_key.lower() in INPUT_KEY_TO_DIRS
                 or any(input_key.lower().endswith(s) for s in ("_name", "_model"))
                 or any(isinstance(v, str) and v.lower().endswith(MODEL_EXTENSIONS) for v in existing[:10])
             ):
                 continue
-            allowed_dirs = set(_infer_dirs_for_input(node_class, input_key))
+            allowed_dirs: set[str] = set()
+            if direct_matches:
+                for dm in direct_matches:
+                    d_dir = str((catalog_index.get(dm) or {}).get("directory") or "").strip()
+                    if d_dir:
+                        allowed_dirs.add(d_dir)
+                if (
+                    input_key.lower() in INPUT_KEY_TO_DIRS
+                    or any(k in node_class.lower() for k in ("conditioning", "backgroundremoval", "latentupscale", "clipvision", "upscale", "lora", "vae", "unet", "diffusion"))
+                ):
+                    allowed_dirs.update(_infer_dirs_for_input(node_class, input_key))
+            else:
+                allowed_dirs.update(_infer_dirs_for_input(node_class, input_key))
             seen = set(str(x) for x in existing)
+            for name in direct_matches:
+                if name not in seen:
+                    existing.append(name)
+                    seen.add(name)
             for name, meta in catalog_index.items():
                 if not isinstance(meta, dict):
                     continue

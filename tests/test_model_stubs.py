@@ -312,3 +312,93 @@ class ModelStubsTests(unittest.TestCase):
                 "https://huggingface.co/Comfy-Org/ltx-2.3/resolve/main/split_files/loras/ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors",
             ),
         )
+
+    def test_parse_app_page_model_specs_chained_consts_factories_and_3arg_file_of(self) -> None:
+        js_snippet = """
+        const HF = 'https://huggingface.co/Comfy-Org'
+        const TATAMI = `${HF}/Comfy-Tatami/resolve/main`
+        const lora = (map, label) => ({
+          folder: 'loras',
+          node: 'LoraLoaderModelOnly',
+          field: 'lora_name',
+          name: `comfy_tatami_${map}.safetensors`,
+          label,
+          url: `${TATAMI}/loras/comfy_tatami_${map}.safetensors`
+        })
+        const MATERIAL_MODELS = [
+          { folder: 'diffusion_models', node: 'UNETLoader', field: 'unet_name', name: 'qwen_image_edit_2509_int8_convrot.safetensors', url: `${TATAMI}/diffusion_models/qwen_image_edit_2509_int8_convrot.safetensors` },
+          lora('basecolor', 'Base color'),
+          lora('normal', 'Normal'),
+          { folder: 'embeddings', node: 'ConditioningLoader', field: 'conditioning_name', name: 'marigold_v2_albedo_conditioning.safetensors', url: `${TATAMI}/embeddings/marigold_v2_albedo_conditioning.safetensors` }
+        ]
+        const REPOS = {
+          moss: 'https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main',
+          ltx25: 'https://huggingface.co/Lightricks/LTX-2.5/resolve/main'
+        }
+        const KINDS = {
+          unet: ['diffusion_models', 'UNETLoader', 'unet_name'],
+          upscaler: ['latent_upscale_models', 'LatentUpscaleModelLoader', 'model_name']
+        }
+        function fileOf(kind, repo, name, label, size) {
+          const [folder, node, field] = KINDS[kind]
+          return { folder, node, field, name, label, size, url: `${repo}/${folder}/${name}` }
+        }
+        const FILES = {
+          moss: fileOf('unet', REPOS.moss, 'moss_image_sft_int8_convrot.safetensors', 'MOSS', 1),
+          up: fileOf('upscaler', `${REPOS.ltx25}/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors`, 'Up', 2)
+        }
+        """
+        specs = model_stubs.parse_app_page_model_specs(js_snippet)
+        by_name = {s["name"]: s for s in specs}
+
+        self.assertEqual(
+            by_name["comfy_tatami_basecolor.safetensors"]["url"],
+            "https://huggingface.co/Comfy-Org/Comfy-Tatami/resolve/main/loras/comfy_tatami_basecolor.safetensors",
+        )
+        self.assertEqual(by_name["comfy_tatami_basecolor.safetensors"]["node"], "LoraLoaderModelOnly")
+        self.assertEqual(by_name["comfy_tatami_normal.safetensors"]["directory"], "loras")
+        self.assertEqual(
+            by_name["marigold_v2_albedo_conditioning.safetensors"],
+            {
+                "name": "marigold_v2_albedo_conditioning.safetensors",
+                "directory": "embeddings",
+                "url": "https://huggingface.co/Comfy-Org/Comfy-Tatami/resolve/main/embeddings/marigold_v2_albedo_conditioning.safetensors",
+                "node": "ConditioningLoader",
+                "field": "conditioning_name",
+            },
+        )
+        self.assertEqual(
+            by_name["qwen_image_edit_2509_int8_convrot.safetensors"]["url"],
+            "https://huggingface.co/Comfy-Org/Comfy-Tatami/resolve/main/diffusion_models/qwen_image_edit_2509_int8_convrot.safetensors",
+        )
+        self.assertEqual(
+            by_name["moss_image_sft_int8_convrot.safetensors"]["url"],
+            "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/diffusion_models/moss_image_sft_int8_convrot.safetensors",
+        )
+        self.assertEqual(by_name["moss_image_sft_int8_convrot.safetensors"]["node"], "UNETLoader")
+        self.assertEqual(
+            by_name["ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"]["directory"],
+            "latent_upscale_models",
+        )
+
+    def test_needs_apps_catalog_refresh_detects_catalog_file_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs_root = Path(tmp) / "stubs"
+            support_dir = Path(tmp) / "support"
+            support_dir.mkdir(parents=True)
+            cat_file = support_dir / "apps-catalog.json"
+            cat_file.write_text('{"apps":[]}', encoding="utf-8")
+
+            self.assertTrue(model_stubs.needs_apps_catalog_refresh(stubs_root, support_dir))
+            mtime, size = model_stubs._catalog_file_sig(support_dir)
+            model_stubs._write_sync_state(
+                stubs_root,
+                catalog_mtime=mtime,
+                catalog_size=size,
+                app_count=0,
+            )
+            self.assertFalse(model_stubs.needs_apps_catalog_refresh(stubs_root, support_dir))
+
+            # Updating apps-catalog.json immediately triggers refresh without waiting for TTL
+            cat_file.write_text('{"apps":[{"slug":"texture-generator"}]}', encoding="utf-8")
+            self.assertTrue(model_stubs.needs_apps_catalog_refresh(stubs_root, support_dir))
