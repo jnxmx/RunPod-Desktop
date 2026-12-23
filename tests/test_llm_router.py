@@ -820,7 +820,7 @@ class OpenCodeBackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(iso["mcp"], {"servers": {}})
             self.assertEqual(iso["plugins"], [])
             self.assertEqual(iso["skills"], [])
-            self.assertEqual(iso["permissions"], [{"action": "*", "resource": "*", "effect": "deny"}])
+            self.assertEqual(iso["permissions"], [{"action": "*", "resource": "*", "effect": "ask"}])
             self.assertEqual(
                 iso["providers"]["p"]["settings"]["apiKey"],
                 f"{{file:{(cfg_dir / '.key').resolve()}}}",
@@ -974,7 +974,7 @@ class OpenCodeBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(str(seen["cwd"]).endswith("rp-opencode-workdir"))
         self.assertEqual(seen["iso_cfg"]["mcp"], {"servers": {}})
         self.assertEqual(seen["iso_cfg"]["plugins"], [])
-        self.assertEqual(seen["iso_cfg"]["permissions"], [{"action": "*", "resource": "*", "effect": "deny"}])
+        self.assertEqual(seen["iso_cfg"]["permissions"], [{"action": "*", "resource": "*", "effect": "ask"}])
 
 
 class ClaudeCliTests(unittest.IsolatedAsyncioTestCase):
