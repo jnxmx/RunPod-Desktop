@@ -110,6 +110,50 @@ class LLMConfigAndSSETests(unittest.TestCase):
         self.assertEqual(parsed[1]["input"], {"limit": 5})
         self.assertEqual(parsed[2], {"type": "text", "text": "After text"})
 
+    def test_tool_call_parser_recovers_malformed_json_and_rejects_prose(self):
+        # Extra closing brace (real Neon save_skill bug)
+        extra_brace = '<comfy_tool_call>{"name":"save_skill","input":{"body":"hi"}}}</comfy_tool_call>'
+        parsed_extra = sse_mod.parse_cli_tool_calls(extra_brace)
+        self.assertEqual(len(parsed_extra), 1)
+        self.assertEqual(parsed_extra[0]["type"], "tool_use")
+        self.assertEqual(parsed_extra[0]["name"], "save_skill")
+        self.assertEqual(parsed_extra[0]["input"], {"body": "hi"})
+
+        # Markdown code fence + trailing comma
+        fenced = (
+            "<comfy_tool_call>\n```json\n"
+            '{"name": "set_widget", "input": {"value": "ok",},}\n'
+            "```\n</comfy_tool_call>"
+        )
+        parsed_fenced = sse_mod.parse_cli_tool_calls(fenced)
+        self.assertEqual(len(parsed_fenced), 1)
+        self.assertEqual(parsed_fenced[0]["type"], "tool_use")
+        self.assertEqual(parsed_fenced[0]["name"], "set_widget")
+        self.assertEqual(parsed_fenced[0]["input"], {"value": "ok"})
+
+        # Unclosed tag at EOF on StreamingToolCallSplitter.flush()
+        splitter = sse_mod.StreamingToolCallSplitter()
+        emitted = splitter.feed('Run: <comfy_tool_call>{"name": "ping", "input": {"x": 1}}')
+        emitted.extend(splitter.flush())
+        self.assertEqual(emitted[0], {"type": "text", "text": "Run: "})
+        self.assertEqual(emitted[1]["type"], "tool_use")
+        self.assertEqual(emitted[1]["name"], "ping")
+        self.assertEqual(emitted[1]["input"], {"x": 1})
+
+        # Streaming extra brace inside closed tag
+        splitter2 = sse_mod.StreamingToolCallSplitter()
+        emitted2 = splitter2.feed(extra_brace)
+        emitted2.extend(splitter2.flush())
+        self.assertEqual(len(emitted2), 1)
+        self.assertEqual(emitted2[0]["type"], "tool_use")
+        self.assertEqual(emitted2[0]["name"], "save_skill")
+
+        # Reject trailing non-delimiter prose and missing tool name
+        prose = '<comfy_tool_call>{"name": "foo", "input": {}} trailing prose</comfy_tool_call>'
+        self.assertEqual(sse_mod.parse_cli_tool_calls(prose), [{"type": "text", "text": prose}])
+        no_name = '<comfy_tool_call>{"input": {"a": 1}}</comfy_tool_call>'
+        self.assertEqual(sse_mod.parse_cli_tool_calls(no_name), [{"type": "text", "text": no_name}])
+
     def test_fast_title_generation_avoids_backend_call(self):
         body = {
             "model": "claude-haiku-4-5",
@@ -288,6 +332,18 @@ class LLMConfigAndSSETests(unittest.TestCase):
 
 
 class AgyCliTests(unittest.IsolatedAsyncioTestCase):
+    def test_agy_acp_command_disables_default_customizations(self):
+        client = agy_mod._AgyAcpClient("/usr/local/bin/agy")
+        self.assertEqual(
+            client._acp_command(),
+            [
+                "/usr/local/bin/agy",
+                "acp",
+                "--dangerously-skip-permissions",
+                "--include-default-customizations=false",
+            ],
+        )
+
     async def test_stream_agy_turn_passes_effort_and_budgeted_prompt(self):
         captured: dict[str, object] = {}
 
@@ -1168,6 +1224,9 @@ class ClaudeCliTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--input-format", args)
         idx = args.index("--input-format")
         self.assertEqual(args[idx + 1], "stream-json")
+        self.assertIn("--disable-slash-commands", args)
+        self.assertIn("--strict-mcp-config", args)
+        self.assertIn("--mcp-config", args)
         p_idx = args.index("-p")
         self.assertTrue(args[p_idx + 1].startswith("--"))
 
@@ -1243,6 +1302,33 @@ class ClaudeCliTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(emitted, [])
         self.assertIn("Failed to authenticate: OAuth session expired", str(ctx.exception))
+
+    async def test_stream_claude_turn_falls_back_when_isolation_flags_unknown(self):
+        calls: list[list[str]] = []
+
+        async def _fake_run(args, cwd, env, stdin_payload=None):
+            calls.append(list(args))
+            if "--strict-mcp-config" in args:
+                return 1, [], "error: unknown option '--strict-mcp-config'"
+            return 0, ["Fallback OK"], ""
+
+        with (
+            mock.patch.object(claude_mod, "resolve_claude_bin", return_value="/usr/bin/claude"),
+            mock.patch.object(claude_mod, "_run_claude_once", side_effect=_fake_run),
+        ):
+            out = [
+                c
+                async for c in claude_mod.stream_claude_turn(
+                    {"messages": [{"role": "user", "content": "hi"}]},
+                    model="opus",
+                )
+            ]
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--strict-mcp-config", calls[0])
+        self.assertNotIn("--strict-mcp-config", calls[1])
+        self.assertNotIn("--disable-slash-commands", calls[1])
+        self.assertIn("Fallback OK", "".join(out))
 
 
 if __name__ == "__main__":
