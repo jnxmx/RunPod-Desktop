@@ -330,6 +330,42 @@ class LLMConfigAndSSETests(unittest.TestCase):
         self.assertIn('"title"', budgeted)
         self.assertIn('"required":["node_id"]', budgeted)
 
+    def test_build_cli_prompt_preserves_system_and_initial_user_when_tool_result_is_huge(self):
+        target_task = "Create a skill for minimax h3"
+        body = {
+            "system": "SYSTEM_RULE_HEADER " + ("Keep workflow edits minimal.\n" * 4_500) + " SYSTEM_RULE_FOOTER",
+            "tools": [
+                {
+                    "name": "print_workflow",
+                    "description": "Print workflow JSON",
+                    "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                }
+            ],
+            "messages": [
+                {"role": "user", "content": target_task},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "tu_1", "name": "print_workflow", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_1",
+                            "content": "NODE_DATA " * 25_000,
+                        }
+                    ],
+                },
+            ],
+        }
+        prompt = sse_mod.build_cli_prompt(body, max_chars=150_000)
+        self.assertLessEqual(len(prompt), 150_000)
+        self.assertIn("[System Instructions]", prompt)
+        self.assertIn("SYSTEM_RULE_HEADER", prompt)
+        self.assertIn(target_task, prompt)
+        self.assertIn("[tool output trimmed]", prompt)
+
 
 class AgyCliTests(unittest.IsolatedAsyncioTestCase):
     def test_agy_acp_command_disables_default_customizations(self):
@@ -343,6 +379,91 @@ class AgyCliTests(unittest.IsolatedAsyncioTestCase):
                 "--include-default-customizations=false",
             ],
         )
+
+    def test_agy_fingerprint_and_session_reuse_across_cache_control_and_compaction(self):
+        body_t1 = {
+            "system": "SYS",
+            "tools": [{"name": "ls_nodes", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Inspect graph", "cache_control": {"type": "ephemeral"}}],
+                }
+            ],
+        }
+        body_t2 = {
+            "system": "SYS",
+            "tools": [{"name": "ls_nodes", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Inspect graph"}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "tu_1", "name": "ls_nodes", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_1",
+                            "content": "BIG_RESULT " * 500,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
+                },
+            ],
+        }
+        ctx1, h1, sk1 = agy_mod._fingerprint_turn(body_t1)
+        ctx2, h2, sk2 = agy_mod._fingerprint_turn(body_t2)
+        self.assertEqual(ctx1, ctx2)
+        self.assertEqual(h1[0], h2[0])
+
+        mgr = agy_mod._AgyAcpManager()
+        sess = agy_mod._AgyAcpSession(
+            session_id="s1",
+            context_hash=ctx2,
+            prefix_hashes=h2,
+            prefix_skeletons=sk2,
+        )
+        mgr._sessions["s1"] = sess
+
+        # Turn 3: older tool_result body is compacted/stubbed, cache_control moves to newest turn
+        body_t3_compacted = {
+            "system": "SYS",
+            "tools": [{"name": "ls_nodes", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Inspect graph"}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "tu_1", "name": "ls_nodes", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_1", "content": "[compacted]"},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Next step"}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Proceed", "cache_control": {"type": "ephemeral"}}],
+                },
+            ],
+        }
+        ctx3, h3, sk3 = agy_mod._fingerprint_turn(body_t3_compacted)
+        self.assertIs(mgr._find_matching_session(ctx3, h3, sk3), sess)
+
+        # Different initial user prompt must NOT reuse session
+        body_new = {
+            **body_t3_compacted,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Different chat"}]}]
+            + body_t3_compacted["messages"][1:],
+        }
+        ctx_n, h_n, sk_n = agy_mod._fingerprint_turn(body_new)
+        self.assertIsNone(mgr._find_matching_session(ctx_n, h_n, sk_n))
 
     async def test_stream_agy_turn_passes_effort_and_budgeted_prompt(self):
         captured: dict[str, object] = {}
