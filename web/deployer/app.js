@@ -713,7 +713,7 @@ async function runpodFetch(path, options = {}) {
     headers.set("Content-Type", "application/json");
   }
 
-  const timeoutMs = customTimeoutMs ?? (String(fetchOptions.method || "GET").toUpperCase() === "POST" ? 25000 : 12000);
+  const timeoutMs = customTimeoutMs ?? (String(fetchOptions.method || "GET").toUpperCase() === "POST" ? 35000 : 12000);
   const controller = new AbortController();
   const externalSignal = fetchOptions.signal;
   if (externalSignal?.aborted) {
@@ -3975,6 +3975,39 @@ function removeWaitingCandidate(rowId) {
   renderGpuTable();
 }
 
+function isFatalDeployError(rawMessage) {
+  const msg = String(rawMessage || "");
+  const lowerErr = msg.toLowerCase();
+  return (
+    msg.includes("401") || msg.includes("402") || msg.includes("403") ||
+    lowerErr.includes("unauthorized") || lowerErr.includes("payment") || lowerErr.includes("balance")
+  );
+}
+
+function getDeployRetryWaitSeconds(defaultSec) {
+  if (!isRateLimited()) return defaultSec;
+  return Math.max(defaultSec, Math.ceil((state.rateLimitedUntilMs - Date.now()) / 1000));
+}
+
+function formatDeployRetryError(rawMessage) {
+  const cleaned = String(rawMessage || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "Нет свободных машин на RunPod — повторяем попытку.";
+  const clipped = cleaned.length > 220 ? `${cleaned.slice(0, 217)}...` : cleaned;
+  return `Последняя попытка не удалась: ${clipped}`;
+}
+
+function formatDeployRetrySub(elapsedMs, attempt, { waitSec = 0, rateLimited = false, inFlight = false } = {}) {
+  const parts = [];
+  if (attempt > 1) parts.push(`Попытка ${attempt}`);
+  parts.push(formatElapsedShort(elapsedMs));
+  if (inFlight && attempt > 1) {
+    parts.push("запрос...");
+  } else if (waitSec > 0) {
+    parts.push(rateLimited ? `пауза ${waitSec} с (лимит 429)` : `повтор через ${waitSec} с`);
+  }
+  return parts.join(" · ");
+}
+
 async function startDeploymentSequence(candidates, oldBadPodId = null, { singleGpuOnly = false, huntMode = false } = {}) {
   if (singleGpuOnly && !state.deployCreateInFlight) {
     state.currentDeploySessionId = null;
@@ -4020,6 +4053,7 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
   const isSingleCandidate = Boolean(singleGpuOnly && candidates.length === 1);
   let lastGpuKey = null;
   let lastWasHidden = null;
+  let previousRetryAlert = "";
 
   const getHuntTitle = (list, isSingle, isHunt, hasHeld) => {
     if (hasHeld) return "Поиск замены";
@@ -4028,7 +4062,11 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
     return "Поиск свободной GPU";
   };
 
-  const formatHuntMeta = () => formatElapsedShort(Date.now() - sessionStartedAt);
+  const formatHuntMeta = (opts = {}) => formatDeployRetrySub(
+    Date.now() - sessionStartedAt,
+    Math.max(1, state.redeployCount),
+    opts
+  );
 
   const syncPendingRetryUI = ({ title, sub, alertText, alertClass, candidatesList }) => {
     let sourceList = candidatesList?.length ? candidatesList : (huntMode ? Array.from(state.waitingCandidates.values()) : candidates);
@@ -4110,8 +4148,8 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
       syncUI: () => syncPendingRetryUI({
         title: getHuntTitle(Array.from(state.waitingCandidates.values()), false, true, Boolean(oldBadPodId || state.heldBadPodIds.size > 0)),
         sub: formatHuntMeta(),
-        alertText: "",
-        alertClass: "monitor-alert",
+        alertText: previousRetryAlert,
+        alertClass: previousRetryAlert ? "monitor-alert alert-warn" : "monitor-alert",
         candidatesList: Array.from(state.waitingCandidates.values())
       }),
       cancel: cancelWaitingSession
@@ -4165,9 +4203,9 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
 
       syncPendingRetryUI({
         title: getHuntTitle(currentCandidates, isSingleCandidate, huntMode, Boolean(oldBadPodId || state.heldBadPodIds.size > 0)),
-        sub: formatHuntMeta(),
-        alertText: "",
-        alertClass: "monitor-alert",
+        sub: formatHuntMeta({ inFlight: true }),
+        alertText: previousRetryAlert,
+        alertClass: previousRetryAlert ? "monitor-alert alert-warn" : "monitor-alert",
         candidatesList: currentCandidates
       });
 
@@ -4189,11 +4227,7 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
             } catch (err) {
               const msg = err.message || "ошибка";
               lastErrorMessage = msg;
-              const lowerErr = msg.toLowerCase();
-              if (
-                msg.includes("401") || msg.includes("402") || msg.includes("403") ||
-                lowerErr.includes("unauthorized") || lowerErr.includes("payment") || lowerErr.includes("balance")
-              ) {
+              if (isFatalDeployError(msg)) {
                 isFatalAuthOrBilling = true;
               }
             }
@@ -4244,7 +4278,7 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
         ctrl.launchCandidate = candidate;
         updateLeftColumnOrder();
         await Promise.all([fetchActivePods(), fetchBalance()]);
-        if (!ctrl.logAbortController) startLogStreamForPod(ctrl);
+        if (!isLogStreamActive(ctrl)) startLogStreamForPod(ctrl);
         return;
       }
 
@@ -4263,7 +4297,9 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
         return;
       }
 
-      for (let sec = 3; sec > 0; sec--) {
+      previousRetryAlert = formatDeployRetryError(lastErrorMessage);
+      const waitSeconds = getDeployRetryWaitSeconds(3);
+      for (let sec = waitSeconds; sec > 0; sec--) {
         if (state.currentDeploySessionId !== sessionId) return;
         const liveList = Array.from(state.waitingCandidates.values());
         if (liveList.length === 0) {
@@ -4272,9 +4308,9 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
         }
         syncPendingRetryUI({
           title: getHuntTitle(liveList, isSingleCandidate, huntMode, Boolean(oldBadPodId || state.heldBadPodIds.size > 0)),
-          sub: formatHuntMeta(),
-          alertText: "",
-          alertClass: "monitor-alert",
+          sub: formatHuntMeta({ waitSec: sec, rateLimited: isRateLimited() }),
+          alertText: previousRetryAlert,
+          alertClass: "monitor-alert alert-warn",
           candidatesList: liveList
         });
         await new Promise((r) => setTimeout(r, 1000));
@@ -4292,9 +4328,9 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
         title: getHuntTitle(currentCandidates, isSingleCandidate, huntMode, hasHeld),
         sub: state.redeployCount === 1 && !huntMode && !hasHeld
           ? `Запуск · ${candidate.price.toFixed(2)} $/ч`
-          : formatHuntMeta(),
-        alertText: "",
-        alertClass: "monitor-alert",
+          : formatHuntMeta({ inFlight: true }),
+        alertText: previousRetryAlert,
+        alertClass: previousRetryAlert ? "monitor-alert alert-warn" : "monitor-alert",
         candidatesList: currentCandidates
       });
 
@@ -4306,11 +4342,7 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
       } catch (err) {
         state.deployCreateInFlight = false;
         lastErrorMessage = err.message || "";
-        const lowerErr = lastErrorMessage.toLowerCase();
-        if (
-          lastErrorMessage.includes("401") || lastErrorMessage.includes("402") || lastErrorMessage.includes("403") ||
-          lowerErr.includes("unauthorized") || lowerErr.includes("payment") || lowerErr.includes("balance")
-        ) {
+        if (isFatalDeployError(lastErrorMessage)) {
           isFatalAuthOrBilling = true;
           break;
         }
@@ -4362,7 +4394,7 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
         updateLeftColumnOrder();
 
         await Promise.all([fetchActivePods(), fetchBalance()]);
-        if (!ctrl.logAbortController) startLogStreamForPod(ctrl);
+        if (!isLogStreamActive(ctrl)) startLogStreamForPod(ctrl);
         return;
       } catch (err) {
         lastErrorMessage = err.message || "";
@@ -4404,7 +4436,8 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
       return;
     }
 
-    const waitSeconds = huntMode ? 3 : 5;
+    previousRetryAlert = formatDeployRetryError(lastErrorMessage);
+    const waitSeconds = getDeployRetryWaitSeconds(huntMode ? 3 : 5);
     for (let sec = waitSeconds; sec > 0; sec--) {
       if (state.currentDeploySessionId !== sessionId) return;
       const liveList = huntMode ? Array.from(state.waitingCandidates.values()) : currentCandidates;
@@ -4414,16 +4447,16 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
       }
       syncPendingRetryUI({
         title: getHuntTitle(liveList, isSingleCandidate, huntMode, Boolean(oldBadPodId || state.heldBadPodIds.size > 0)),
-        sub: formatHuntMeta(),
-        alertText: "",
-        alertClass: "monitor-alert",
+        sub: formatHuntMeta({ waitSec: sec, rateLimited: isRateLimited() }),
+        alertText: previousRetryAlert,
+        alertClass: "monitor-alert alert-warn",
         candidatesList: liveList
       });
       await new Promise((r) => setTimeout(r, 1000));
     }
 
     if (state.currentDeploySessionId !== sessionId) return;
-    if (!huntMode) {
+    if (!huntMode && !isRateLimited()) {
       try { await fetchGpuCatalog(true); } catch {}
     }
   }
