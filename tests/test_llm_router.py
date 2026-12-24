@@ -465,6 +465,26 @@ class AgyCliTests(unittest.IsolatedAsyncioTestCase):
         ctx_n, h_n, sk_n = agy_mod._fingerprint_turn(body_new)
         self.assertIsNone(mgr._find_matching_session(ctx_n, h_n, sk_n))
 
+    def test_agy_acp_prompt_blocks_stay_under_utf8_byte_cap(self):
+        mgr = agy_mod._AgyAcpManager()
+        body = {
+            "system": ("Системная инструкция для ComfyUI агента. " * 2_800),
+            "tools": [
+                {
+                    "name": "print_workflow",
+                    "description": "Print workflow JSON",
+                    "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                }
+            ],
+            "messages": [{"role": "user", "content": "Create a skill for minimax h3"}],
+        }
+        blocks = mgr._build_acp_prompt_blocks(body, matched_prefix_len=0)
+        text = blocks[0]["text"]
+        self.assertLessEqual(len(text.encode("utf-8")), agy_mod._ACP_MAX_PROMPT_UTF8_BYTES)
+        self.assertIn("[System Instructions]", text)
+        self.assertIn("[Conversation Transcript]", text)
+        self.assertIn("Create a skill for minimax h3", text)
+
     async def test_stream_agy_turn_passes_effort_and_budgeted_prompt(self):
         captured: dict[str, object] = {}
 
@@ -505,7 +525,7 @@ class AgyCliTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[args.index("--model") + 1], "gemini-4-hydrogen-low")
         prompt_idx = args.index("-p")
         prompt_arg = args[prompt_idx + 1]
-        expected_budget = 110_000 if os.name == "nt" else 400_000
+        expected_budget = 110_000 if os.name == "nt" else 140_000
         self.assertLessEqual(len(prompt_arg), expected_budget)
         self.assertIn("усиль описание в промпте того что зрачки белые", prompt_arg)
         self.assertTrue(any("Done updating prompt." in c for c in chunks))
