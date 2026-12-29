@@ -155,6 +155,7 @@ const state = {
   heldBadPodIds: new Set(),
   redeployTriggeredPodIds: new Set(),
   deployCreateInFlight: false,
+  deployCreatePromise: null,
   currentDeploySessionId: null,
   redeployCount: 0,
   redeployInProgress: false,
@@ -3950,6 +3951,10 @@ function cancelWaitingSession() {
 
 function addWaitingCandidate(row) {
   if (!row) return;
+  if (!state.activeWaitSession && state.deployCreateInFlight && state.currentDeploySessionId !== null) {
+    alert("Сейчас уже выполняется запрос создания пода. Подождите пару секунд.");
+    return;
+  }
   const rowId = row.rowId || `${row.gpuId}__${row.cloud}`;
   state.waitingCandidates.set(rowId, { ...row, rowId });
   if (state.activeWaitSession) {
@@ -3989,11 +3994,54 @@ function getDeployRetryWaitSeconds(defaultSec) {
   return Math.max(defaultSec, Math.ceil((state.rateLimitedUntilMs - Date.now()) / 1000));
 }
 
-function formatDeployRetryError(rawMessage) {
+const NO_CAPACITY_DEPLOY_PATTERNS = Object.freeze([
+  "no longer any instances available",
+  "no instances available",
+  "no available instances",
+  "not enough instances available",
+  "no machines available",
+  "out of stock",
+  "insufficient capacity",
+  "insufficient supply",
+  "supply constraint",
+  "currently unavailable"
+]);
+
+function isNoCapacityDeployError(rawMessage) {
+  const cleaned = String(rawMessage || "").replace(/\s+/g, " ").trim().toLowerCase();
+  if (!cleaned) return true;
+  if (cleaned.includes("429") || cleaned.includes("rate limit") || cleaned.includes("too many requests")) {
+    return false;
+  }
+  return NO_CAPACITY_DEPLOY_PATTERNS.some((pattern) => cleaned.includes(pattern));
+}
+
+function pickPreferredRetryError(currentMessage, nextMessage) {
+  const next = String(nextMessage || "").trim();
+  if (!next) return currentMessage;
+  if (!currentMessage) return next;
+  if (isNoCapacityDeployError(next) && !isNoCapacityDeployError(currentMessage)) {
+    return currentMessage;
+  }
+  return next;
+}
+
+function formatDeployRetryAlert(rawMessage, { huntMode = false } = {}) {
   const cleaned = String(rawMessage || "").replace(/\s+/g, " ").trim();
-  if (!cleaned) return "Нет свободных машин на RunPod — повторяем попытку.";
+  if (isNoCapacityDeployError(cleaned)) {
+    if (huntMode) {
+      return { text: "", className: "monitor-alert" };
+    }
+    return {
+      text: "Свободных машин с нужными параметрами сейчас нет — повторяем попытку.",
+      className: "monitor-alert"
+    };
+  }
   const clipped = cleaned.length > 220 ? `${cleaned.slice(0, 217)}...` : cleaned;
-  return `Последняя попытка не удалась: ${clipped}`;
+  return {
+    text: `Последняя попытка не удалась: ${clipped}`,
+    className: "monitor-alert alert-warn"
+  };
 }
 
 function formatDeployRetrySub(elapsedMs, attempt, { waitSec = 0, rateLimited = false, inFlight = false } = {}) {
@@ -4013,7 +4061,8 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
     state.currentDeploySessionId = null;
     state.redeployInProgress = false;
   }
-  if (state.deployCreateInFlight) {
+  const canQueueAfterCancelledCreate = Boolean(huntMode && state.currentDeploySessionId === null);
+  if (state.deployCreateInFlight && !canQueueAfterCancelledCreate) {
     if (singleGpuOnly) alert("Сейчас уже выполняется запрос создания пода. Подождите пару секунд.");
     return;
   }
@@ -4053,7 +4102,31 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
   const isSingleCandidate = Boolean(singleGpuOnly && candidates.length === 1);
   let lastGpuKey = null;
   let lastWasHidden = null;
-  let previousRetryAlert = "";
+  let previousRetryAlert = { text: "", className: "monitor-alert" };
+
+  const waitForPriorCreate = async () => {
+    while (state.deployCreateInFlight && state.deployCreatePromise) {
+      if (state.currentDeploySessionId !== sessionId) return false;
+      await state.deployCreatePromise;
+    }
+    return state.currentDeploySessionId === sessionId && !state.deployCreateInFlight;
+  };
+
+  const beginCreateLock = () => {
+    let resolveDone = null;
+    const donePromise = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
+    state.deployCreateInFlight = true;
+    state.deployCreatePromise = donePromise;
+    return () => {
+      state.deployCreateInFlight = false;
+      if (state.deployCreatePromise === donePromise) {
+        state.deployCreatePromise = null;
+      }
+      resolveDone();
+    };
+  };
 
   const getHuntTitle = (list, isSingle, isHunt, hasHeld) => {
     if (hasHeld) return "Поиск замены";
@@ -4148,8 +4221,8 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
       syncUI: () => syncPendingRetryUI({
         title: getHuntTitle(Array.from(state.waitingCandidates.values()), false, true, Boolean(oldBadPodId || state.heldBadPodIds.size > 0)),
         sub: formatHuntMeta(),
-        alertText: previousRetryAlert,
-        alertClass: previousRetryAlert ? "monitor-alert alert-warn" : "monitor-alert",
+        alertText: previousRetryAlert.text,
+        alertClass: previousRetryAlert.className,
         candidatesList: Array.from(state.waitingCandidates.values())
       }),
       cancel: cancelWaitingSession
@@ -4197,15 +4270,15 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
     let isFatalAuthOrBilling = false;
 
     if (huntMode && currentCandidates.length > 1) {
-      if (state.currentDeploySessionId !== sessionId || state.deployCreateInFlight) return;
+      if (!(await waitForPriorCreate())) return;
       state.redeployCount += 1;
-      state.deployCreateInFlight = true;
+      const releaseCreateLock = beginCreateLock();
 
       syncPendingRetryUI({
         title: getHuntTitle(currentCandidates, isSingleCandidate, huntMode, Boolean(oldBadPodId || state.heldBadPodIds.size > 0)),
         sub: formatHuntMeta({ inFlight: true }),
-        alertText: previousRetryAlert,
-        alertClass: previousRetryAlert ? "monitor-alert alert-warn" : "monitor-alert",
+        alertText: previousRetryAlert.text,
+        alertClass: previousRetryAlert.className,
         candidatesList: currentCandidates
       });
 
@@ -4226,7 +4299,7 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
               }
             } catch (err) {
               const msg = err.message || "ошибка";
-              lastErrorMessage = msg;
+              lastErrorMessage = pickPreferredRetryError(lastErrorMessage, msg);
               if (isFatalDeployError(msg)) {
                 isFatalAuthOrBilling = true;
               }
@@ -4234,7 +4307,7 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
           })
         );
       } finally {
-        state.deployCreateInFlight = false;
+        releaseCreateLock();
       }
 
       if (state.currentDeploySessionId !== sessionId) return;
@@ -4297,7 +4370,7 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
         return;
       }
 
-      previousRetryAlert = formatDeployRetryError(lastErrorMessage);
+      previousRetryAlert = formatDeployRetryAlert(lastErrorMessage, { huntMode });
       const waitSeconds = getDeployRetryWaitSeconds(3);
       for (let sec = waitSeconds; sec > 0; sec--) {
         if (state.currentDeploySessionId !== sessionId) return;
@@ -4309,8 +4382,8 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
         syncPendingRetryUI({
           title: getHuntTitle(liveList, isSingleCandidate, huntMode, Boolean(oldBadPodId || state.heldBadPodIds.size > 0)),
           sub: formatHuntMeta({ waitSec: sec, rateLimited: isRateLimited() }),
-          alertText: previousRetryAlert,
-          alertClass: "monitor-alert alert-warn",
+          alertText: previousRetryAlert.text,
+          alertClass: previousRetryAlert.className,
           candidatesList: liveList
         });
         await new Promise((r) => setTimeout(r, 1000));
@@ -4329,31 +4402,41 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
         sub: state.redeployCount === 1 && !huntMode && !hasHeld
           ? `Запуск · ${candidate.price.toFixed(2)} $/ч`
           : formatHuntMeta({ inFlight: true }),
-        alertText: previousRetryAlert,
-        alertClass: previousRetryAlert ? "monitor-alert alert-warn" : "monitor-alert",
+        alertText: previousRetryAlert.text,
+        alertClass: previousRetryAlert.className,
         candidatesList: currentCandidates
       });
 
-      if (state.currentDeploySessionId !== sessionId || state.deployCreateInFlight) return;
-      state.deployCreateInFlight = true;
+      if (!(await waitForPriorCreate())) return;
+      const releaseCreateLock = beginCreateLock();
       let created = null;
+      let createErr = null;
       try {
         created = await runpodFetch("/pods", { method: "POST", body: JSON.stringify(buildPayload(candidate)) });
       } catch (err) {
-        state.deployCreateInFlight = false;
-        lastErrorMessage = err.message || "";
-        if (isFatalDeployError(lastErrorMessage)) {
+        createErr = err;
+      } finally {
+        releaseCreateLock();
+      }
+      if (createErr) {
+        const errMsg = createErr.message || "";
+        lastErrorMessage = pickPreferredRetryError(lastErrorMessage, errMsg);
+        if (isFatalDeployError(errMsg)) {
           isFatalAuthOrBilling = true;
           break;
         }
         await new Promise((r) => setTimeout(r, 600));
         continue;
       }
-      state.deployCreateInFlight = false;
 
       try {
         const newPodId = created?.id;
         if (!newPodId) throw new Error("RunPod вернул пустой ID.");
+
+        if (state.currentDeploySessionId !== sessionId) {
+          runpodFetch(`/pods/${encodeURIComponent(newPodId)}`, { method: "DELETE" }).catch(() => {});
+          return;
+        }
 
         const activeTplId = state.currentTemplate?.templateId || "casls01eko";
         const activeHttpPorts = parseTemplateHttpPorts(state.currentTemplate?.ports);
@@ -4397,7 +4480,7 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
         if (!isLogStreamActive(ctrl)) startLogStreamForPod(ctrl);
         return;
       } catch (err) {
-        lastErrorMessage = err.message || "";
+        lastErrorMessage = pickPreferredRetryError(lastErrorMessage, err.message || "");
         await new Promise((r) => setTimeout(r, 600));
       }
     }
@@ -4429,14 +4512,16 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
       syncPendingRetryUI({
         title: getHuntTitle(currentCandidates, isSingleCandidate, huntMode, false),
         sub: formatHuntMeta(),
-        alertText: `Выбранные видеокарты недоступны: ${lastErrorMessage || "нет свободных машин"}.`,
+        alertText: isNoCapacityDeployError(lastErrorMessage)
+          ? "Выбранные видеокарты сейчас недоступны — нет свободных машин на RunPod."
+          : `Выбранные видеокарты недоступны: ${lastErrorMessage}.`,
         alertClass: "monitor-alert alert-error",
         candidatesList: currentCandidates
       });
       return;
     }
 
-    previousRetryAlert = formatDeployRetryError(lastErrorMessage);
+    previousRetryAlert = formatDeployRetryAlert(lastErrorMessage, { huntMode });
     const waitSeconds = getDeployRetryWaitSeconds(huntMode ? 3 : 5);
     for (let sec = waitSeconds; sec > 0; sec--) {
       if (state.currentDeploySessionId !== sessionId) return;
@@ -4448,8 +4533,8 @@ async function startDeploymentSequence(candidates, oldBadPodId = null, { singleG
       syncPendingRetryUI({
         title: getHuntTitle(liveList, isSingleCandidate, huntMode, Boolean(oldBadPodId || state.heldBadPodIds.size > 0)),
         sub: formatHuntMeta({ waitSec: sec, rateLimited: isRateLimited() }),
-        alertText: previousRetryAlert,
-        alertClass: "monitor-alert alert-warn",
+        alertText: previousRetryAlert.text,
+        alertClass: previousRetryAlert.className,
         candidatesList: liveList
       });
       await new Promise((r) => setTimeout(r, 1000));
